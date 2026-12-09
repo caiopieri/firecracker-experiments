@@ -1,0 +1,54 @@
+name: Firecracker 3-State Lifecycle Experiment
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  firecracker-experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify KVM availability
+        run: |
+          ls -la /dev/kvm
+          sudo chmod 666 /dev/kvm
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd e2fsprogs
+
+      - name: Build Firecracker binary, kernel & Debian rootfs (Chromium + Xvfb + Blender)
+        run: bash scripts/build_rootfs.sh
+
+      - name: Run 3-state Firecracker lifecycle experiment
+        run: sudo python3 scripts/run_experiment.py
+
+      - name: Publish summary
+        if: always()
+        run: |
+          echo "### Firecracker 3-State Lifecycle Results" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f artifacts/results.json ]; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat artifacts/results.json >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "results.json was not generated — check vm1.log / vm2.log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload logs and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firecracker-experiment-results
+          path: |
+            artifacts/results.json
+            artifacts/vm1.log
+            artifacts/vm2.log
+          if-no-files-found: ignore
