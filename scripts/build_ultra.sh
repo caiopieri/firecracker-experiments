@@ -40,7 +40,7 @@ ldd "${GUEST_INIT_BIN}" 2>&1 || true
 GUEST_INIT_BYTES="$(du -sb "${GUEST_INIT_BIN}" | awk '{print $1}')"
 
 ULTRA_DIR="$(mktemp -d)"
-mkdir -p "${ULTRA_DIR}"/{sbin,proc,sys,dev,dev/pts,dev/shm,tmp,run,etc,mnt/user,opt/apps/blender,opt/apps/chromium_ro,opt/apps/chromium_env}
+mkdir -p "${ULTRA_DIR}"/{sbin,proc,sys,dev,dev/pts,dev/shm,tmp,run,etc,mnt/user,opt/apps/blender,opt/apps/chromium_ro,opt/apps/chromium_env,opt/apps/obscura}
 chmod 1777 "${ULTRA_DIR}/tmp" "${ULTRA_DIR}/dev/shm"
 cp "${GUEST_INIT_BIN}" "${ULTRA_DIR}/sbin/init"
 chmod +x "${ULTRA_DIR}/sbin/init"
@@ -54,7 +54,7 @@ ULTRA_BASE_BYTES="$(du -sb "${ART_DIR}/ultra-base.sqsh" | awk '{print $1}')"
 echo "==> Built ultra-base.sqsh (LZ4): guest-init=${GUEST_INIT_BYTES} B, sqsh=${ULTRA_BASE_BYTES} B"
 
 # ---------------- 2. SELF-CONTAINED BLENDER SQUASHFS (WITH GLIBC FOR MUSL/SCRATCH) ----------------
-if [[ ! -f "${ART_DIR}/blender-ultra.sqsh" ]]; then
+if [[ ! -f "${ART_DIR}/blender-ultra.sqsh" || ! -f "${ART_DIR}/blender-ultra.sqsh.bytes" ]]; then
   echo "==> Building blender-ultra.sqsh (with bundled glibc + .so libs, verified in alpine:3.20)..."
   BCTX="$(mktemp -d)"
   cat > "${BCTX}/Dockerfile" <<'EOF'
@@ -132,17 +132,19 @@ EOF
   docker run --rm -v "${BEXT}:/opt/apps/blender:ro" alpine:3.20 /opt/apps/blender/blender --background --version
 
   BLENDER_RAW_BYTES="$(du -sb "${BEXT}" | awk '{print $1}')"
+  rm -f "${ART_DIR}/blender-ultra.sqsh"
   mksquashfs "${BEXT}" "${ART_DIR}/blender-ultra.sqsh" -comp zstd -noappend >/dev/null
   BLENDER_SQSH_BYTES="$(du -sb "${ART_DIR}/blender-ultra.sqsh" | awk '{print $1}')"
+  printf "%s\n" "${BLENDER_RAW_BYTES}" > "${ART_DIR}/blender-ultra.sqsh.raw"
+  printf "%s\n" "${BLENDER_SQSH_BYTES}" > "${ART_DIR}/blender-ultra.sqsh.bytes"
   truncate -s 1024M "${ART_DIR}/blender-ultra.sqsh"
   rm -rf "${BEXT}"
-else
-  BLENDER_RAW_BYTES=0
-  BLENDER_SQSH_BYTES=0
 fi
+BLENDER_RAW_BYTES="$(cat "${ART_DIR}/blender-ultra.sqsh.raw")"
+BLENDER_SQSH_BYTES="$(cat "${ART_DIR}/blender-ultra.sqsh.bytes")"
 
 # ---------------- 3. STRIPPED CHROMIUM SQUASHFS (OPTION B ON-DEMAND) ----------------
-if [[ ! -f "${ART_DIR}/chromium.sqsh" ]]; then
+if [[ ! -f "${ART_DIR}/chromium.sqsh" || ! -f "${ART_DIR}/chromium.sqsh.bytes" ]]; then
   echo "==> Building stripped chromium.sqsh (on-demand browser module)..."
   CCTX="$(mktemp -d)"
   cat > "${CCTX}/Dockerfile" <<'EOF'
@@ -163,16 +165,64 @@ EOF
   docker export "${CID_CU}" | tar -xf - -C "${CEXT}"
   docker rm "${CID_CU}" >/dev/null
   CHROMIUM_RAW_BYTES="$(du -sb "${CEXT}" | awk '{print $1}')"
+  rm -f "${ART_DIR}/chromium.sqsh"
   mksquashfs "${CEXT}" "${ART_DIR}/chromium.sqsh" -comp zstd -noappend >/dev/null
   CHROMIUM_SQSH_BYTES="$(du -sb "${ART_DIR}/chromium.sqsh" | awk '{print $1}')"
+  printf "%s\n" "${CHROMIUM_RAW_BYTES}" > "${ART_DIR}/chromium.sqsh.raw"
+  printf "%s\n" "${CHROMIUM_SQSH_BYTES}" > "${ART_DIR}/chromium.sqsh.bytes"
   truncate -s 1024M "${ART_DIR}/chromium.sqsh"
   rm -rf "${CEXT}"
-else
-  CHROMIUM_RAW_BYTES=0
-  CHROMIUM_SQSH_BYTES=0
 fi
+CHROMIUM_RAW_BYTES="$(cat "${ART_DIR}/chromium.sqsh.raw")"
+CHROMIUM_SQSH_BYTES="$(cat "${ART_DIR}/chromium.sqsh.bytes")"
 
-# ---------------- 4. COMPILE SLIM LINUX 6.1.155 VMLINUX ----------------
+# ---------------- 4. OBSCURA RUST HEADLESS BROWSER (OPTION A ON-DEMAND) ----------------
+if [[ ! -f "${ART_DIR}/obscura.sqsh" || ! -f "${ART_DIR}/obscura.sqsh.bytes" ]]; then
+  echo "==> Building self-contained obscura.sqsh (Obscura v0.2.8 Rust + V8, verified in alpine:3.20)..."
+  OCTX="$(mktemp -d)"
+  cat > "${OCTX}/Dockerfile" <<'EOF'
+FROM debian:bookworm-slim
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL -o /tmp/obscura.tar.gz "https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.8/obscura-x86_64-linux.tar.gz" \
+    && mkdir -p /opt/obscura_pkg/lib /tmp/obx \
+    && tar -xzf /tmp/obscura.tar.gz -C /tmp/obx \
+    && mv /tmp/obx/obscura /opt/obscura_pkg/obscura.bin \
+    && chmod +x /opt/obscura_pkg/obscura.bin \
+    && rm -rf /tmp/obscura.tar.gz /tmp/obx \
+    && for f in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libgcc_s.so.1; do \
+         for d in /lib64 /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu; do \
+           if [ -e "$d/$f" ]; then cp -L "$d/$f" "/opt/obscura_pkg/lib/$f"; break; fi; \
+         done; \
+       done \
+    && printf '#!/bin/sh\nHERE="$(cd "$(dirname "$0")" && pwd)"\nexec "${HERE}/lib/ld-linux-x86-64.so.2" --library-path "${HERE}/lib" "${HERE}/obscura.bin" "$@"\n' > /opt/obscura_pkg/obscura \
+    && chmod +x /opt/obscura_pkg/obscura
+EOF
+  docker build -t fc-ultra-obscura:latest "${OCTX}"
+  rm -rf "${OCTX}"
+  CID_OU="$(docker create fc-ultra-obscura:latest)"
+  OEXT="/tmp/obscura_ext"
+  rm -rf "${OEXT}"
+  docker cp "${CID_OU}:/opt/obscura_pkg" "${OEXT}"
+  docker rm "${CID_OU}" >/dev/null
+
+  echo "==> Smoke-testing obscura inside pure musl alpine:3.20..."
+  docker run --rm -v "${OEXT}:/opt/apps/obscura:ro" alpine:3.20 /opt/apps/obscura/obscura --version
+
+  OBSCURA_RAW_BYTES="$(du -sb "${OEXT}" | awk '{print $1}')"
+  rm -f "${ART_DIR}/obscura.sqsh"
+  mksquashfs "${OEXT}" "${ART_DIR}/obscura.sqsh" -comp zstd -noappend >/dev/null
+  OBSCURA_SQSH_BYTES="$(du -sb "${ART_DIR}/obscura.sqsh" | awk '{print $1}')"
+  printf "%s\n" "${OBSCURA_RAW_BYTES}" > "${ART_DIR}/obscura.sqsh.raw"
+  printf "%s\n" "${OBSCURA_SQSH_BYTES}" > "${ART_DIR}/obscura.sqsh.bytes"
+  truncate -s 1024M "${ART_DIR}/obscura.sqsh"
+  rm -rf "${OEXT}"
+fi
+OBSCURA_RAW_BYTES="$(cat "${ART_DIR}/obscura.sqsh.raw")"
+OBSCURA_SQSH_BYTES="$(cat "${ART_DIR}/obscura.sqsh.bytes")"
+
+# ---------------- 5. COMPILE SLIM LINUX 6.1.155 VMLINUX ----------------
 if [[ ! -f "${ART_DIR}/vmlinux-slim" ]]; then
   echo "==> Compiling lean Linux 6.1.155 vmlinux-slim for Firecracker..."
   KVER="6.1.155"
@@ -249,16 +299,14 @@ if [[ ! -f "${ART_DIR}/vmlinux-slim" ]]; then
     --enable USERFAULTFD
 
   make olddefconfig >/dev/null
-  echo "==> Key vmlinux-slim config options:"
-  grep -E "^(CONFIG_(X86_MPPARSE|VIRTIO_MMIO|VIRTIO_MMIO_CMDLINE_DEVICES|VIRTIO_BLK|VIRTIO_VSOCKETS|VIRTIO_BALLOON|SQUASHFS|OVERLAY_FS|SERIAL_8250_CONSOLE|KVM_GUEST)|# CONFIG_ACPI )" .config || true
   make -j"$(nproc)" vmlinux
   cp vmlinux "${ART_DIR}/vmlinux-slim"
   popd >/dev/null
   rm -rf "${KSRC}"
 fi
 
-# ---------------- 5. COMPILE RUST HOST ORCHESTRATOR (host-orch) ----------------
-echo "==> Compiling Rust host-orch (tokio proxy + fastcdc/blake3 + UFFD handler)..."
+# ---------------- 6. COMPILE RUST HOST ORCHESTRATOR (host-orch) ----------------
+echo "==> Compiling Rust host-orch..."
 cargo build --release --manifest-path "${ROOT_DIR}/host-orch/Cargo.toml"
 cp "${ROOT_DIR}/host-orch/target/release/host-orch" "${ART_DIR}/host-orch"
 chmod +x "${ART_DIR}/host-orch"
@@ -275,6 +323,8 @@ cat > "${ART_DIR}/ultra_meta.json" <<EOF
   "blender_sqsh_bytes": ${BLENDER_SQSH_BYTES},
   "chromium_raw_bytes": ${CHROMIUM_RAW_BYTES},
   "chromium_sqsh_bytes": ${CHROMIUM_SQSH_BYTES},
+  "obscura_raw_bytes": ${OBSCURA_RAW_BYTES},
+  "obscura_sqsh_bytes": ${OBSCURA_SQSH_BYTES},
   "vmlinux_ci_bytes": ${VMLINUX_CI_BYTES},
   "vmlinux_slim_bytes": ${VMLINUX_SLIM_BYTES},
   "host_orch_bytes": ${HOST_ORCH_BYTES}

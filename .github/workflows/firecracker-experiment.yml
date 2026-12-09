@@ -82,9 +82,26 @@ jobs:
             nftables iptables clang llvm iproute2
           rustup target add x86_64-unknown-linux-musl
 
-      - name: Build ultra-base.sqsh (Rust musl PID 1), blender-ultra.sqsh, chromium.sqsh, vmlinux-slim & host-orch
+      - name: Cache heavy compiled artifacts (vmlinux-slim, app sqsh images) & Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            artifacts/vmlinux
+            artifacts/vmlinux-slim
+            artifacts/blender-ultra.sqsh*
+            artifacts/chromium.sqsh*
+            artifacts/obscura.sqsh*
+            ~/.cargo/registry
+            guest-init/target
+            host-orch/target
+          key: ultra-v2-${{ runner.os }}-${{ hashFiles('scripts/build_ultra.sh', 'guest-init/Cargo.toml', 'host-orch/Cargo.toml') }}
+          restore-keys: |
+            ultra-v2-${{ runner.os }}-
+
+      - name: Build ultra-base.sqsh (Rust musl PID 1), blender-ultra.sqsh, chromium.sqsh, obscura.sqsh, vmlinux-slim & host-orch
         run: |
           sudo env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" bash scripts/build_ultra.sh
+          sudo chown -R "$(id -u):$(id -g)" artifacts guest-init/target host-orch/target "${CARGO_HOME:-$HOME/.cargo}" || true
 
       - name: Run Step 10 (Ultra-Minimal Rust + SquashFS + virtio-vsock + Slim Kernel)
         run: sudo python3 scripts/run_etapa10.py
@@ -92,7 +109,10 @@ jobs:
       - name: Run Step 11 (Host Rust Orchestrator, tokio Proxy, fastcdc+blake3, UFFD, nftables/eBPF, Balloon, Paused Pool)
         run: sudo python3 scripts/run_etapa11.py
 
-      - name: Publish Steps 10-11 report to Job Summary
+      - name: Run Step 12 (Obscura Rust Browser, Speculative Wake-up, Proxy Pooling/DNS Cache, DOM Compaction)
+        run: sudo python3 scripts/run_etapa12.py
+
+      - name: Publish Steps 10-12 report to Job Summary
         if: always()
         run: |
           if [ -f artifacts/report_10_11.md ]; then
@@ -101,7 +121,7 @@ jobs:
             echo "report_10_11.md was not generated — check logs." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload Steps 10-11 results and logs
+      - name: Upload Steps 10-12 results and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -110,6 +130,7 @@ jobs:
             artifacts/report_10_11.md
             artifacts/etapa10_results.json
             artifacts/etapa11_results.json
+            artifacts/etapa12_results.json
             artifacts/ultra_meta.json
             artifacts/*.log
           if-no-files-found: ignore

@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -143,11 +143,10 @@ fn vsock_connect(cid: u32, port: u32) -> io::Result<fs::File> {
 fn read_manifest_apps() -> Vec<String> {
     let mut apps = Vec::new();
     if let Ok(raw) = fs::read_to_string("/mnt/user/.sandbox_manifest.json") {
-        if raw.contains("\"blender\"") {
-            apps.push("blender".to_string());
-        }
-        if raw.contains("\"chromium\"") {
-            apps.push("chromium".to_string());
+        for app in ["blender", "chromium", "obscura"] {
+            if raw.contains(&format!("\"{app}\"")) {
+                apps.push(app.to_string());
+            }
         }
     }
     apps
@@ -176,7 +175,8 @@ fn mount_chromium() -> io::Result<()> {
         do_mount("tmpfs", "/dev/shm", "tmpfs", 0, Some("size=512m,mode=1777"))?;
     }
     if !Path::new("/opt/apps/chromium_ro/usr").exists() {
-        do_mount("/dev/vdd", "/opt/apps/chromium_ro", "squashfs", libc::MS_RDONLY, None)?;
+        let dev = if Path::new("/dev/vdd").exists() { "/dev/vdd" } else { "/dev/vdc" };
+        do_mount(dev, "/opt/apps/chromium_ro", "squashfs", libc::MS_RDONLY, None)?;
     }
     if !is_mounted("/opt/apps/chromium_env") {
         let _ = fs::create_dir_all("/tmp/chr_u");
@@ -196,10 +196,86 @@ fn mount_chromium() -> io::Result<()> {
         do_mount("/proc", "/opt/apps/chromium_env/proc", "none", libc::MS_BIND, None)?;
         do_mount("/dev", "/opt/apps/chromium_env/dev", "none", libc::MS_BIND, None)?;
         do_mount("/dev/shm", "/opt/apps/chromium_env/dev/shm", "none", libc::MS_BIND, None)?;
+        let _ = unsafe { libc::chmod(cstr("/opt/apps/chromium_env/dev/shm").as_ptr(), 0o1777) };
         do_mount("/mnt/user", "/opt/apps/chromium_env/mnt/user", "none", libc::MS_BIND, None)?;
         let _ = fs::write("/opt/apps/chromium_env/etc/hosts", "127.0.0.1 localhost\n");
     }
     Ok(())
+}
+
+fn mount_obscura() -> io::Result<()> {
+    if !Path::new("/opt/apps/obscura/obscura.bin").exists() {
+        let dev = if Path::new("/dev/vde").exists() {
+            "/dev/vde"
+        } else if Path::new("/dev/vdd").exists() {
+            "/dev/vdd"
+        } else {
+            "/dev/vdc"
+        };
+        do_mount(dev, "/opt/apps/obscura", "squashfs", libc::MS_RDONLY, None)?;
+    }
+    Ok(())
+}
+
+fn sum_proc_rss_mb(needle: &str) -> f64 {
+    let mut total_kb = 0u64;
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(cmd) = fs::read(format!("/proc/{s}/cmdline")) {
+                let text = String::from_utf8_lossy(&cmd);
+                if text.contains(needle) {
+                    if let Ok(st) = fs::read_to_string(format!("/proc/{s}/status")) {
+                        for ln in st.lines() {
+                            if ln.starts_with("VmRSS:") {
+                                if let Some(kb) = ln.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()) {
+                                    total_kb += kb;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ((total_kb as f64 / 1024.0) * 100.0).round() / 100.0
+}
+
+fn run_and_measure(mut cmd: Command, proc_needle: &str) -> io::Result<(i32, f64, f64, String, String)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let t0 = Instant::now();
+    let mut child = cmd.spawn()?;
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+
+    let t_out = thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = out_pipe.read_to_end(&mut s);
+        String::from_utf8_lossy(&s).into_owned()
+    });
+    let t_err = thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = err_pipe.read_to_end(&mut s);
+        String::from_utf8_lossy(&s).into_owned()
+    });
+
+    let mut peak_rss = 0.0f64;
+    let status = loop {
+        peak_rss = peak_rss.max(sum_proc_rss_mb(proc_needle));
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => thread::sleep(Duration::from_millis(15)),
+        }
+    };
+    let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    Ok((status.code().unwrap_or(-1), ms, peak_rss, stdout, stderr))
 }
 
 fn json_escape(s: &str) -> String {
@@ -316,6 +392,7 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                     let res = match app {
                         "blender" => mount_blender(),
                         "chromium" => mount_chromium(),
+                        "obscura" => mount_obscura(),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown app")),
                     };
                     if let Err(e) = res {
@@ -355,10 +432,10 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
             }
             "CHROMIUM_TEST" => {
                 let url = parts.get(1).copied().unwrap_or("http://api.authorized.local/app");
-                let t0 = Instant::now();
                 let mut cmd = Command::new("/usr/bin/chromium");
                 cmd.args([
                     "--headless=new",
+                    "--ozone-platform=headless",
                     "--no-sandbox",
                     "--disable-gpu",
                     "--proxy-server=http://127.0.0.1:3128",
@@ -380,19 +457,47 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                         Ok(())
                     });
                 }
-                let out = cmd.output();
-                let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                match out {
-                    Ok(o) => {
-                        let dom = String::from_utf8_lossy(&o.stdout);
-                        let snippet: String = dom.chars().take(400).collect();
-                        let err_s: String = String::from_utf8_lossy(&o.stderr).chars().take(200).collect();
+                match run_and_measure(cmd, "chromium") {
+                    Ok((rc, ms, peak_rss, dom, err_s)) => {
+                        let snippet: String = dom.chars().take(600).collect();
+                        let esnip: String = err_s.chars().take(250).collect();
                         format!(
-                            "{{\"rc\":{},\"ms\":{},\"dom_snippet\":\"{}\",\"stderr\":\"{}\"}}\n",
-                            o.status.code().unwrap_or(-1), ms, json_escape(&snippet), json_escape(&err_s)
+                            "{{\"rc\":{},\"ms\":{},\"peak_rss_mb\":{},\"shm_mb\":{},\"dom_snippet\":\"{}\",\"stderr\":\"{}\"}}\n",
+                            rc, ms, peak_rss, mount_size_mb("/dev/shm"), json_escape(&snippet), json_escape(&esnip)
                         )
                     }
-                    Err(e) => format!("{{\"rc\":-1,\"ms\":{},\"error\":\"{}\"}}\n", ms, json_escape(&e.to_string())),
+                    Err(e) => format!("{{\"rc\":-1,\"error\":\"{}\"}}\n", json_escape(&e.to_string())),
+                }
+            }
+            "OBSCURA_TEST" => {
+                let url = parts.get(1).copied().unwrap_or("http://api.authorized.local/js_app");
+                let mut cmd = Command::new("/opt/apps/obscura/lib/ld-linux-x86-64.so.2");
+                cmd.args([
+                    "--library-path",
+                    "/opt/apps/obscura/lib",
+                    "/opt/apps/obscura/obscura.bin",
+                    "--proxy",
+                    "http://127.0.0.1:3128",
+                    "--allow-private-network",
+                    "--storage-dir",
+                    "/mnt/user/obscura-store",
+                    "fetch",
+                    "--dump",
+                    "html",
+                    url,
+                ]);
+                cmd.env("HOME", "/tmp");
+                cmd.env("TMPDIR", "/tmp");
+                match run_and_measure(cmd, "obscura.bin") {
+                    Ok((rc, ms, peak_rss, html, err_s)) => {
+                        let snippet: String = html.chars().take(600).collect();
+                        let esnip: String = err_s.chars().take(250).collect();
+                        format!(
+                            "{{\"rc\":{},\"ms\":{},\"peak_rss_mb\":{},\"shm_mb\":{},\"dom_snippet\":\"{}\",\"stderr\":\"{}\"}}\n",
+                            rc, ms, peak_rss, mount_size_mb("/dev/shm"), json_escape(&snippet), json_escape(&esnip)
+                        )
+                    }
+                    Err(e) => format!("{{\"rc\":-1,\"error\":\"{}\"}}\n", json_escape(&e.to_string())),
                 }
             }
             "VSOCK_HTTP" => {
@@ -464,7 +569,7 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                     libc::sync();
                     libc::umount(cstr("/mnt/user").as_ptr());
                     libc::sync();
-                    libc::reboot(libc::RB_POWER_OFF);
+                    libc::reboot(libc::RB_AUTOBOOT);
                 }
                 break;
             }
@@ -506,8 +611,10 @@ fn main() {
         for app in read_manifest_apps() {
             if app == "blender" && Path::new("/dev/vdc").exists() {
                 let _ = mount_blender();
-            } else if app == "chromium" && Path::new("/dev/vdd").exists() {
+            } else if app == "chromium" {
                 let _ = mount_chromium();
+            } else if app == "obscura" {
+                let _ = mount_obscura();
             }
         }
     }

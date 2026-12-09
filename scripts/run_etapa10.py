@@ -101,6 +101,19 @@ def wait_for_vsock_ping(vsock_uds, timeout=20.0):
     raise RuntimeError(f"Timed out waiting for vsock PING: {last_err}")
 
 
+def stop_vm(proc, vsock_uds, log_f):
+    try:
+        vsock_cmd(vsock_uds, "SHUTDOWN", timeout=2.0)
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2.5)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        proc.wait(timeout=3.0)
+    log_f.close()
+
+
 class HotmountServer:
     def __init__(self, uds_5201):
         self.uds_5201 = uds_5201
@@ -254,9 +267,7 @@ def main():
         rss_a_mb = read_proc_rss_mb(p_a.pid)
         assert ping_a["net_ifaces"] == ["lo"], f"Expected only ['lo'], got {ping_a['net_ifaces']}"
         assert ping_a["shm_mb"] == 0, f"Expected offline shm_mb=0, got {ping_a['shm_mb']}"
-        vsock_cmd(vsock_uds, "SHUTDOWN")
-        p_a.wait(timeout=5)
-        l_a.close()
+        stop_vm(p_a, vsock_uds, l_a)
         print("    10A:", {"boot_ms": boot_ci_ms, "rss_mb": rss_a_mb, **ping_a})
 
         # ---------------- 10B: SLIM VMLINUX + QUIET + ULTRA-BASE + HOT-MOUNT ----------------
@@ -307,9 +318,7 @@ def main():
         assert vs_ssrf["status"] == 403
         assert "UNEXPECTED" not in vs_ok["direct_ssrf_err"]
 
-        vsock_cmd(vsock_uds, "SHUTDOWN")
-        p_b.wait(timeout=5)
-        l_b.close()
+        stop_vm(p_b, vsock_uds, l_b)
         print("    10B:", {
             "boot_slim_ms": boot_slim_ms,
             "hm_blender": hm_blender,
@@ -339,9 +348,7 @@ def main():
         assert ping_c["shm_mb"] >= 512, ping_c
         b_ver_c = vsock_cmd(vsock_uds, "BLENDER_VER")
         assert b_ver_c["rc"] == 0, b_ver_c
-        vsock_cmd(vsock_uds, "SHUTDOWN")
-        p_c.wait(timeout=5)
-        l_c.close()
+        stop_vm(p_c, vsock_uds, l_c)
 
         proxy_stats = json.load(open(proxy_stats_path)) if os.path.exists(proxy_stats_path) else {}
 
