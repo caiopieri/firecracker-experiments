@@ -141,6 +141,7 @@ class HotmountServer:
                     app = conn.recv(128).decode("utf-8").strip()
                     img_map = {
                         "blender": os.path.join(ART_DIR, "blender-ultra.sqsh"),
+                        "sculta": os.path.join(ART_DIR, "sculta.sqsh"),
                         "chromium": os.path.join(ART_DIR, "chromium.sqsh"),
                     }
                     t0 = time.monotonic()
@@ -271,7 +272,7 @@ def main():
         print("    10A:", {"boot_ms": boot_ci_ms, "rss_mb": rss_a_mb, **ping_a})
 
         # ---------------- 10B: SLIM VMLINUX + QUIET + ULTRA-BASE + HOT-MOUNT ----------------
-        print("==> [Etapa 10B] Booting custom vmlinux-slim + quiet loglevel=0 + on-demand Blender & Chromium...")
+        print("==> [Etapa 10B] Booting custom vmlinux-slim + quiet loglevel=0 + on-demand Sculta (Rust 3D) & Chromium...")
         disk_b = os.path.join(RUN_DIR, "disk_10b.ext4")
         create_ext4(disk_b, 128)
         empty_b = os.path.join(RUN_DIR, "empty_b.img")
@@ -292,17 +293,20 @@ def main():
             app_chromium_path=empty_c,
             mem_mib=1024,
         )
+        # Note: /drives/app_blender -> /dev/vdc slot reused for /drives/app_sculta when patching via HotmountServer
         ping_b = wait_for_vsock_ping(vsock_uds)
         boot_slim_ms = round((time.monotonic() - t0_b) * 1000.0, 2)
         rss_b_mb = read_proc_rss_mb(p_b.pid)
         assert ping_b["net_ifaces"] == ["lo"]
         assert ping_b["shm_mb"] == 0
 
-        # Hot-mount Blender over vsock
-        hm_blender = vsock_cmd(vsock_uds, "HOTMOUNT blender")
-        assert hm_blender["ok"], hm_blender
-        b_ver = vsock_cmd(vsock_uds, "BLENDER_VER")
-        assert b_ver["rc"] == 0 and "3.6.5" in b_ver.get("version", ""), b_ver
+        # Hot-mount Sculta (Rust static musl 3D engine) over vsock
+        hm_sculta = vsock_cmd(vsock_uds, "HOTMOUNT sculta")
+        assert hm_sculta["ok"], hm_sculta
+        s_ver = vsock_cmd(vsock_uds, "SCULTA_VER")
+        assert s_ver["rc"] == 0 and "forma" in s_ver.get("version", "").lower(), s_ver
+        s_test = vsock_cmd(vsock_uds, "SCULTA_TEST")
+        assert s_test["rc"] == 0 and s_test["glb_bytes"] > 0 and s_test["png_bytes"] > 0, s_test
 
         # Hot-mount Chromium over vsock (dynamically allocates 512MB /dev/shm!)
         hm_chr = vsock_cmd(vsock_uds, "HOTMOUNT chromium")
@@ -321,8 +325,9 @@ def main():
         stop_vm(p_b, vsock_uds, l_b)
         print("    10B:", {
             "boot_slim_ms": boot_slim_ms,
-            "hm_blender": hm_blender,
-            "b_ver": b_ver,
+            "hm_sculta": hm_sculta,
+            "s_ver": s_ver,
+            "s_test": {"ms": s_test["ms"], "glb_bytes": s_test["glb_bytes"], "png_bytes": s_test["png_bytes"]},
             "hm_chr": hm_chr,
             "chr_test_ms": chr_test["ms"],
             "vs_ok": vs_ok,
@@ -330,7 +335,7 @@ def main():
         })
 
         # ---------------- 10C: MANIFEST AUTO-PREMOUNT ON WAKE-UP ----------------
-        print("==> [Etapa 10C] Manifest wake-up with vmlinux-slim (auto-premount blender & chromium)...")
+        print("==> [Etapa 10C] Manifest wake-up with vmlinux-slim (auto-premount sculta & chromium)...")
         sock_c = os.path.join(RUN_DIR, "fc10c.sock")
         p_c, l_c, t0_c = start_ultra_vm(
             sock_c, vsock_uds,
@@ -338,16 +343,16 @@ def main():
             "quiet loglevel=0 reboot=k panic=1 pci=off init=/sbin/init rootfstype=squashfs ro vm_profile=browser",
             disk_b,
             os.path.join(ART_DIR, "vm10c_wake.log"),
-            app_blender_path=os.path.join(ART_DIR, "blender-ultra.sqsh"),
+            app_blender_path=os.path.join(ART_DIR, "sculta.sqsh"),
             app_chromium_path=os.path.join(ART_DIR, "chromium.sqsh"),
             mem_mib=1024,
         )
         ping_c = wait_for_vsock_ping(vsock_uds)
         wake_ms = round((time.monotonic() - t0_c) * 1000.0, 2)
-        assert sorted(ping_c["mounted_apps"]) == ["blender", "chromium"], ping_c
+        assert sorted(ping_c["mounted_apps"]) == ["chromium", "sculta"], ping_c
         assert ping_c["shm_mb"] >= 512, ping_c
-        b_ver_c = vsock_cmd(vsock_uds, "BLENDER_VER")
-        assert b_ver_c["rc"] == 0, b_ver_c
+        s_ver_c = vsock_cmd(vsock_uds, "SCULTA_VER")
+        assert s_ver_c["rc"] == 0, s_ver_c
         stop_vm(p_c, vsock_uds, l_c)
 
         proxy_stats = json.load(open(proxy_stats_path)) if os.path.exists(proxy_stats_path) else {}
@@ -357,6 +362,8 @@ def main():
                 "guest_init_kb": round(meta["guest_init_bytes"] / 1024.0, 2),
                 "ultra_base_sqsh_kb": round(meta["ultra_base_sqsh_bytes"] / 1024.0, 2),
                 "ultra_base_sqsh_mb": round(meta["ultra_base_sqsh_bytes"] / 1024.0 / 1024.0, 2),
+                "sculta_raw_mb": round(meta["sculta_raw_bytes"] / 1024.0 / 1024.0, 2),
+                "sculta_sqsh_mb": round(meta["sculta_sqsh_bytes"] / 1024.0 / 1024.0, 2),
                 "blender_sqsh_mb": round(meta["blender_sqsh_bytes"] / 1024.0 / 1024.0, 2),
                 "chromium_sqsh_mb": round(meta["chromium_sqsh_bytes"] / 1024.0 / 1024.0, 2),
                 "vmlinux_ci_mb": round(meta["vmlinux_ci_bytes"] / 1024.0 / 1024.0, 2),
@@ -365,7 +372,7 @@ def main():
             "boot_ci_verbose": {"boot_ms": boot_ci_ms, "rss_mb": rss_a_mb, **ping_a},
             "boot_slim_quiet": {"boot_ms": boot_slim_ms, "rss_mb": rss_b_mb, **ping_b},
             "hotmount_vsock": {
-                "blender": {**hm_blender, "host_patch_ms": hm.patch_times_ms.get("blender"), "version_test": b_ver},
+                "sculta": {**hm_sculta, "host_patch_ms": hm.patch_times_ms.get("sculta"), "version_test": s_ver, "render_test": s_test},
                 "chromium": {**hm_chr, "host_patch_ms": hm.patch_times_ms.get("chromium"), "headless_test": chr_test},
             },
             "vsock_proxy_ssrf": {
@@ -373,28 +380,28 @@ def main():
                 "ssrf_imds": vs_ssrf,
                 "host_proxy_stats": proxy_stats,
             },
-            "wake_manifest": {"wake_ms": wake_ms, "ping": ping_c, "blender_ver": b_ver_c},
+            "wake_manifest": {"wake_ms": wake_ms, "ping": ping_c, "sculta_ver": s_ver_c},
         }
         with open(os.path.join(ART_DIR, "etapa10_results.json"), "w") as f:
             json.dump(res10, f, indent=2)
 
         s = res10["sizes"]
-        report_10 = f"""## Etapas 10 e 11 — Arquitetura Ultra-Minimalista (Rust + SquashFS + virtio-vsock + Kernel Slim + Otimizações de Host)
+        report_10 = f"""## Etapas 10, 11 e 12 — Arquitetura Ultra-Minimalista (Rust + SquashFS + virtio-vsock + Kernel Slim + Obscura + Sculta)
 
-### Etapa 10 — Guest Ultra-Minimalista (PID 1 Rust, SquashFS LZ4, virtio-vsock, Kernel Slim, Chromium On-Demand)
+### Etapa 10 — Guest Ultra-Minimalista (PID 1 Rust, SquashFS LZ4, virtio-vsock, Kernel Slim, Sculta & Chromium On-Demand)
 
-| Componente / Métrica | Antes (Debian ext4 + Python + CI Kernel + eth0) | Agora (Rust musl + SquashFS + Slim Kernel + vsock) |
+| Componente / Métrica | Antes (Debian ext4 + Python + CI Kernel + eth0 + Blender) | Agora (Rust musl + SquashFS + Slim Kernel + vsock + Sculta) |
 | :--- | :--- | :--- |
 | **PID 1 + Agente (`/sbin/init`)** | `/bin/sh` + `python3` + `iproute2` + `curl` | Binário Rust estático (`musl`): **`{s['guest_init_kb']} KB`** (`init_us={ping_b['init_us']} µs`) |
 | **Rootfs Base Read-Only** | `1718–2500 MB` (`ext4`) | `ultra-base.sqsh` (`LZ4`): **`{s['ultra_base_sqsh_kb']} KB` (`{s['ultra_base_sqsh_mb']} MB`)** |
+| **Engine 3D Sob Demanda (Sculta vs Blender)** | `blender-ultra.sqsh` (`{s['blender_sqsh_mb']} MB`, glibc embutido) | `sculta.sqsh` (`forma 0.4.6` static musl): **`{s['sculta_sqsh_mb']} MB`** (montado em `{round(hm_sculta['hotmount_us']/1000.0, 2)} ms`, modelagem+`.glb`+PNG 512px em **`{s_test['ms']} ms`**) |
 | **Browser (Opção B Sob Demanda)** | Embutido no rootfs base | `chromium.sqsh` stripped (`zstd`): **`{s['chromium_sqsh_mb']} MB`** (montado em `{round(hm_chr['hotmount_us']/1000.0, 2)} ms`, `/dev/shm`: `0 MB` → `{hm_chr['shm_mb']} MB`) |
-| **Blender Autocontido (Alpine/musl OK)** | `342.16 MB` (`128` `.so`, exigia glibc do base) | `blender-ultra.sqsh` (c/ `glibc` embutido): **`{s['blender_sqsh_mb']} MB`** (montado em `{round(hm_blender['hotmount_us']/1000.0, 2)} ms`) |
 | **Kernel `vmlinux`** | CI padrão: **`{s['vmlinux_ci_mb']} MB`** | `vmlinux-slim` (sem ACPI/PCI/IPv6/Netfilter/USB/Som/Ftrace): **`{s['vmlinux_slim_mb']} MB`** |
 | **Boot até 1º `PING` (`virtio-vsock`)** | CI verbose: `{boot_ci_ms} ms` (RSS `{rss_a_mb} MB`) | `vmlinux-slim` + `quiet loglevel=0`: **`{boot_slim_ms} ms`** (RSS `{rss_b_mb} MB`) |
 | **Rede & `/dev/shm` por Perfil** | `eth0` TAP + `512m /dev/shm` fixo | `net_ifaces={ping_b['net_ifaces']}` (ZERO `eth0`), `offline`: `shm={ping_b['shm_mb']} MB`, `tmp={ping_b['tmp_mb']} MB` |
 | **Chromium via TCP→vsock (sem `eth0`)** | Via `tap0` IP | `CHROMIUM_TEST` (`--headless=new --dump-dom`) via ponte `127.0.0.1:3128 → AF_VSOCK:5202`: **`ULTRA_VSOCK_OK`** em `{chr_test['ms']} ms` |
 | **Proxy vsock + SSRF na Raiz** | Regras iptables/proxy TCP | Secret swap HTTP `{vs_ok['status']}` (`REAL_KEY_ACCEPTED`) • SSRF proxy `{vs_ssrf['status']}` • SSRF TCP direto: `{vs_ok['direct_ssrf_err']}` |
-| **Wake-up com Manifesto + Slim Kernel** | `2240.87 ms` | **`{wake_ms} ms`** (`mounted_apps={ping_c['mounted_apps']}`, `shm={ping_c['shm_mb']} MB`, Blender OK em `{b_ver_c['ms']} ms`) |
+| **Wake-up com Manifesto + Slim Kernel** | `2240.87 ms` | **`{wake_ms} ms`** (`mounted_apps={ping_c['mounted_apps']}`, `shm={ping_c['shm_mb']} MB`, Sculta `--version` em `{s_ver_c['ms']} ms`) |
 """
         with open(os.path.join(ART_DIR, "report_10_11.md"), "w") as f:
             f.write(report_10)

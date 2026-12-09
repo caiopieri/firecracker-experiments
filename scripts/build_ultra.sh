@@ -40,7 +40,7 @@ ldd "${GUEST_INIT_BIN}" 2>&1 || true
 GUEST_INIT_BYTES="$(du -sb "${GUEST_INIT_BIN}" | awk '{print $1}')"
 
 ULTRA_DIR="$(mktemp -d)"
-mkdir -p "${ULTRA_DIR}"/{sbin,proc,sys,dev,dev/pts,dev/shm,tmp,run,etc,mnt/user,opt/apps/blender,opt/apps/chromium_ro,opt/apps/chromium_env,opt/apps/obscura}
+mkdir -p "${ULTRA_DIR}"/{sbin,proc,sys,dev,dev/pts,dev/shm,tmp,run,etc,mnt/user,opt/apps/blender,opt/apps/chromium_ro,opt/apps/chromium_env,opt/apps/obscura,opt/apps/sculta}
 chmod 1777 "${ULTRA_DIR}/tmp" "${ULTRA_DIR}/dev/shm"
 cp "${GUEST_INIT_BIN}" "${ULTRA_DIR}/sbin/init"
 chmod +x "${ULTRA_DIR}/sbin/init"
@@ -222,6 +222,32 @@ fi
 OBSCURA_RAW_BYTES="$(cat "${ART_DIR}/obscura.sqsh.raw")"
 OBSCURA_SQSH_BYTES="$(cat "${ART_DIR}/obscura.sqsh.bytes")"
 
+# ---------------- 4b. SCULTA (FORMA) STATIC RUST 3D ENGINE (ON-DEMAND) ----------------
+if [[ ! -f "${ART_DIR}/sculta.sqsh" || ! -f "${ART_DIR}/sculta.sqsh.bytes" ]]; then
+  echo "==> Building static musl sculta.sqsh (wrong-nebula/sculta v0.4.6, verified in alpine:3.20)..."
+  SEXT="/tmp/sculta_ext"
+  rm -rf "${SEXT}" && mkdir -p "${SEXT}"
+  curl -fsSL -o /tmp/forma-musl.tar.gz "https://github.com/wrong-nebula/sculta/releases/download/v0.4.6/forma-linux-x86_64-musl.tar.gz"
+  tar -xzf /tmp/forma-musl.tar.gz -C "${SEXT}"
+  rm -f /tmp/forma-musl.tar.gz
+  chmod +x "${SEXT}/forma"
+  ldd "${SEXT}/forma" 2>&1 || true
+
+  echo "==> Smoke-testing forma (sculta) inside pure musl alpine:3.20..."
+  docker run --rm -v "${SEXT}:/opt/apps/sculta:ro" alpine:3.20 /opt/apps/sculta/forma --version
+
+  SCULTA_RAW_BYTES="$(du -sb "${SEXT}" | awk '{print $1}')"
+  rm -f "${ART_DIR}/sculta.sqsh"
+  mksquashfs "${SEXT}" "${ART_DIR}/sculta.sqsh" -comp zstd -noappend >/dev/null
+  SCULTA_SQSH_BYTES="$(du -sb "${ART_DIR}/sculta.sqsh" | awk '{print $1}')"
+  printf "%s\n" "${SCULTA_RAW_BYTES}" > "${ART_DIR}/sculta.sqsh.raw"
+  printf "%s\n" "${SCULTA_SQSH_BYTES}" > "${ART_DIR}/sculta.sqsh.bytes"
+  truncate -s 1024M "${ART_DIR}/sculta.sqsh"
+  rm -rf "${SEXT}"
+fi
+SCULTA_RAW_BYTES="$(cat "${ART_DIR}/sculta.sqsh.raw")"
+SCULTA_SQSH_BYTES="$(cat "${ART_DIR}/sculta.sqsh.bytes")"
+
 # ---------------- 5. COMPILE SLIM LINUX 6.1.155 VMLINUX ----------------
 if [[ ! -f "${ART_DIR}/vmlinux-slim" ]]; then
   echo "==> Compiling lean Linux 6.1.155 vmlinux-slim for Firecracker..."
@@ -325,6 +351,8 @@ cat > "${ART_DIR}/ultra_meta.json" <<EOF
   "chromium_sqsh_bytes": ${CHROMIUM_SQSH_BYTES},
   "obscura_raw_bytes": ${OBSCURA_RAW_BYTES},
   "obscura_sqsh_bytes": ${OBSCURA_SQSH_BYTES},
+  "sculta_raw_bytes": ${SCULTA_RAW_BYTES},
+  "sculta_sqsh_bytes": ${SCULTA_SQSH_BYTES},
   "vmlinux_ci_bytes": ${VMLINUX_CI_BYTES},
   "vmlinux_slim_bytes": ${VMLINUX_SLIM_BYTES},
   "host_orch_bytes": ${HOST_ORCH_BYTES}

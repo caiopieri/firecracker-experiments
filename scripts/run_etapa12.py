@@ -138,6 +138,8 @@ class HotmountServer:
                     img_map = {
                         "obscura": os.path.join(ART_DIR, "obscura.sqsh"),
                         "chromium": os.path.join(ART_DIR, "chromium.sqsh"),
+                        "sculta": os.path.join(ART_DIR, "sculta.sqsh"),
+                        "blender": os.path.join(ART_DIR, "blender-ultra.sqsh"),
                     }
                     fc_api(self.active_api_sock, "PATCH", f"/drives/app_{app}", {
                         "drive_id": f"app_{app}",
@@ -250,6 +252,34 @@ def main():
         assert ch_test["rc"] == 0 and "V8_RENDERED_OK_42" in ch_test.get("dom_snippet", ""), ch_test
         stop_vm(p_ch, vsock_uds, l_ch)
 
+        # Sculta (Rust static musl 3D engine) vs Blender 3.6.5
+        print("==> [Etapa 12A-3D] Comparing Sculta v0.4.6 (Rust musl) vs Blender 3.6.5...")
+        disk_sc = os.path.join(RUN_DIR, "disk_sc.ext4")
+        create_ext4(disk_sc, 64)
+        sock_sc = os.path.join(RUN_DIR, "fc12_sc.sock")
+        hm.active_api_sock = sock_sc
+        p_sc, l_sc = start_vm12(sock_sc, vsock_uds, disk_sc, "sculta", empty_app, os.path.join(ART_DIR, "vm12_sculta.log"))
+        wait_for_vsock_ping(vsock_uds)
+        hm_sc = vsock_cmd(vsock_uds, "HOTMOUNT sculta")
+        assert hm_sc["ok"], hm_sc
+        sc_test = vsock_cmd(vsock_uds, "SCULTA_TEST", timeout=15.0)
+        sc_host_rss = read_proc_rss_mb(p_sc.pid)
+        assert sc_test["rc"] == 0 and sc_test["glb_bytes"] > 0 and sc_test["png_bytes"] > 0, sc_test
+        stop_vm(p_sc, vsock_uds, l_sc)
+
+        disk_bl = os.path.join(RUN_DIR, "disk_bl.ext4")
+        create_ext4(disk_bl, 64)
+        sock_bl = os.path.join(RUN_DIR, "fc12_bl.sock")
+        hm.active_api_sock = sock_bl
+        p_bl, l_bl = start_vm12(sock_bl, vsock_uds, disk_bl, "blender", empty_app, os.path.join(ART_DIR, "vm12_blender.log"))
+        wait_for_vsock_ping(vsock_uds)
+        hm_bl = vsock_cmd(vsock_uds, "HOTMOUNT blender")
+        assert hm_bl["ok"], hm_bl
+        bl_ver = vsock_cmd(vsock_uds, "BLENDER_VER", timeout=15.0)
+        bl_host_rss = read_proc_rss_mb(p_bl.pid)
+        assert bl_ver["rc"] == 0 and "3.6.5" in bl_ver.get("version", ""), bl_ver
+        stop_vm(p_bl, vsock_uds, l_bl)
+
         step12a = {
             "obscura": {
                 "sqsh_mb": round(meta["obscura_sqsh_bytes"] / 1024.0 / 1024.0, 2),
@@ -268,6 +298,22 @@ def main():
                 "guest_peak_rss_mb": ch_test["peak_rss_mb"],
                 "host_vm_rss_mb": ch_host_rss,
                 "js_verified": "V8_RENDERED_OK_42" in ch_test["dom_snippet"],
+            },
+            "sculta": {
+                "raw_mb": round(meta["sculta_raw_bytes"] / 1024.0 / 1024.0, 2),
+                "sqsh_mb": round(meta["sculta_sqsh_bytes"] / 1024.0 / 1024.0, 2),
+                "hotmount_ms": round(hm_sc["hotmount_us"] / 1000.0, 2),
+                "eval_glb_png_ms": sc_test["ms"],
+                "glb_bytes": sc_test["glb_bytes"],
+                "png_bytes": sc_test["png_bytes"],
+                "guest_peak_rss_mb": sc_test["peak_rss_mb"],
+                "host_vm_rss_mb": sc_host_rss,
+            },
+            "blender": {
+                "sqsh_mb": round(meta["blender_sqsh_bytes"] / 1024.0 / 1024.0, 2),
+                "hotmount_ms": round(hm_bl["hotmount_us"] / 1000.0, 2),
+                "version_only_ms": bl_ver["ms"],
+                "host_vm_rss_mb": bl_host_rss,
             },
         }
         print("    12A:", step12a)
@@ -443,11 +489,12 @@ def main():
             json.dump(res12, f, indent=2)
 
         report_12 = f"""
-### Etapa 12 — Browser Rust (Obscura) & Otimizações para Agentes LLM
+### Etapa 12 — Browsers & Engines Rust (Obscura + Sculta) & Otimizações para Agentes LLM
 
 | Subetapa | Comparação | Resultado Real Medido |
 | :--- | :--- | :--- |
-| **12A Browser Rust (Opção A) vs Chromium (Opção B)** | Tamanho SquashFS • `/dev/shm` • Hot-Mount • Render JS (`/js_app`) • RSS | **Obscura `v0.2.8`:** `{step12a['obscura']['sqsh_mb']} MB`, `shm={step12a['obscura']['shm_mb']} MB`, hot-mount `{step12a['obscura']['hotmount_ms']} ms`, render V8 `{step12a['obscura']['render_ms']} ms`, guest RSS `{step12a['obscura']['guest_peak_rss_mb']} MB` (`host={ob_host_rss} MB`) • **Chromium:** `{step12a['chromium']['sqsh_mb']} MB`, `shm={step12a['chromium']['shm_mb']} MB`, hot-mount `{step12a['chromium']['hotmount_ms']} ms`, render `{step12a['chromium']['render_ms']} ms`, guest RSS `{step12a['chromium']['guest_peak_rss_mb']} MB` (`host={ch_host_rss} MB`) |
+| **12A Browser Rust (Obscura) vs Chromium** | SquashFS • `/dev/shm` • Hot-Mount • Render JS (`/js_app`) • RSS | **Obscura `v0.2.8`:** `{step12a['obscura']['sqsh_mb']} MB`, `shm={step12a['obscura']['shm_mb']} MB`, hot-mount `{step12a['obscura']['hotmount_ms']} ms`, render V8 `{step12a['obscura']['render_ms']} ms`, guest RSS `{step12a['obscura']['guest_peak_rss_mb']} MB` (`host={ob_host_rss} MB`) • **Chromium:** `{step12a['chromium']['sqsh_mb']} MB`, `shm={step12a['chromium']['shm_mb']} MB`, hot-mount `{step12a['chromium']['hotmount_ms']} ms`, render `{step12a['chromium']['render_ms']} ms`, guest RSS `{step12a['chromium']['guest_peak_rss_mb']} MB` (`host={ch_host_rss} MB`) |
+| **12A-3D Engine 3D Rust (Sculta) vs Blender** | SquashFS • Hot-Mount • Modelagem+`.glb`+PNG 512px | **Sculta `forma 0.4.6` (static musl):** `{step12a['sculta']['sqsh_mb']} MB` (`{step12a['sculta']['raw_mb']} MB` raw), hot-mount `{step12a['sculta']['hotmount_ms']} ms`, cena+`.glb` (`{step12a['sculta']['glb_bytes']} B`)+PNG 512px (`{step12a['sculta']['png_bytes']} B`) em **`{step12a['sculta']['eval_glb_png_ms']} ms`** (`host={sc_host_rss} MB`) • **Blender `3.6.5`:** `{step12a['blender']['sqsh_mb']} MB`, hot-mount `{step12a['blender']['hotmount_ms']} ms`, só `--version` em `{step12a['blender']['version_only_ms']} ms` (`host={bl_host_rss} MB`) |
 | **12B Speculative Wake-up** | Streaming LLM `150 ms` (Reativo vs Especulativo) | Reativo pós-LLM: `{reactive_post_llm_ms} ms` • **Especulativo pós-LLM:** **`{spec_post_llm_ms} ms`** (**`{step12b['latency_hidden_pct']}%`** da espera escondida) |
 | **12C Proxy Rust Pooling + Cache DNS** | 400 reqs (`40` conc, `netem 10ms RTT={netem_active}`) | Sem pool: `{b_nopool['rps']} req/s`, `P50={b_nopool['p50_ms']} ms`, `P99={b_nopool['p99_ms']} ms` • **Com pool + DNS cache:** **`{b_pool['rps']} req/s`**, **`P50={b_pool['p50_ms']} ms`**, **`P99={b_pool['p99_ms']} ms`** (**{step12c['rps_speedup_x']}x** throughput, `pool_hits={st_pl['pool_hits']}`, `dns_hits={st_pl['dns_cache_hits']}`) |
 | **12D Compactação de DOM/HTML (`compact-dom`)** | SaaS HTML (~`{round(cd_saas['raw_bytes']/1024, 1)} KB`) • Obscura `/js_app` | SaaS: `{cd_saas['raw_bytes']} B` (`~{cd_saas['raw_tokens_est']}` tok) → **`{cd_saas['compact_bytes']} B`** (`~{cd_saas['compact_tokens_est']}` tok, **`-{cd_saas['tokens_saved_pct']}%` tokens**) em `{cd_saas['elapsed_us']} µs` (`interactive={cd_saas['interactive_preserved']}`) • Obscura: `{cd_ob['raw_bytes']} B` → `{cd_ob['compact_bytes']} B` (`-{cd_ob['tokens_saved_pct']}%`) |

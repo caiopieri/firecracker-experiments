@@ -143,7 +143,7 @@ fn vsock_connect(cid: u32, port: u32) -> io::Result<fs::File> {
 fn read_manifest_apps() -> Vec<String> {
     let mut apps = Vec::new();
     if let Ok(raw) = fs::read_to_string("/mnt/user/.sandbox_manifest.json") {
-        for app in ["blender", "chromium", "obscura"] {
+        for app in ["blender", "chromium", "obscura", "sculta"] {
             if raw.contains(&format!("\"{app}\"")) {
                 apps.push(app.to_string());
             }
@@ -216,6 +216,20 @@ fn mount_obscura() -> io::Result<()> {
             "/dev/vdc"
         };
         do_mount(dev, "/opt/apps/obscura", "squashfs", libc::MS_RDONLY, None)?;
+    }
+    Ok(())
+}
+
+fn mount_sculta() -> io::Result<()> {
+    if !Path::new("/opt/apps/sculta/forma").exists() {
+        let dev = if Path::new("/dev/vdc").exists() {
+            "/dev/vdc"
+        } else if Path::new("/dev/vdd").exists() {
+            "/dev/vdd"
+        } else {
+            "/dev/vde"
+        };
+        do_mount(dev, "/opt/apps/sculta", "squashfs", libc::MS_RDONLY, None)?;
     }
     Ok(())
 }
@@ -396,6 +410,7 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                         "blender" => mount_blender(),
                         "chromium" => mount_chromium(),
                         "obscura" => mount_obscura(),
+                        "sculta" => mount_sculta(),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown app")),
                     };
                     if let Err(e) = res {
@@ -438,6 +453,47 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                         format!("{{\"rc\":{},\"ms\":{},\"version\":\"{}\"}}\n", o.status.code().unwrap_or(-1), ms, json_escape(first))
                     }
                     Err(e) => format!("{{\"rc\":-1,\"ms\":{},\"error\":\"{}\"}}\n", ms, json_escape(&e.to_string())),
+                }
+            }
+            "SCULTA_VER" => {
+                let t0 = Instant::now();
+                let out = Command::new("/opt/apps/sculta/forma")
+                    .arg("--version")
+                    .output();
+                let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                match out {
+                    Ok(o) => {
+                        let txt = String::from_utf8_lossy(&o.stdout);
+                        let first = txt.lines().next().unwrap_or("").trim();
+                        format!("{{\"rc\":{},\"ms\":{},\"version\":\"{}\"}}\n", o.status.code().unwrap_or(-1), ms, json_escape(first))
+                    }
+                    Err(e) => format!("{{\"rc\":-1,\"ms\":{},\"error\":\"{}\"}}\n", ms, json_escape(&e.to_string())),
+                }
+            }
+            "SCULTA_TEST" => {
+                let scene = "/mnt/user/sculta_scene.sc";
+                let glb = "/mnt/user/sculta_out.glb";
+                let png = "/mnt/user/sculta_render.png";
+                let _ = fs::write(
+                    scene,
+                    "base = box(2, 2, 1) | bevel(\"all\", 0.08)\ntop = sphere(0.8) | move(0, 0, 1.1)\n",
+                );
+                let mut cmd = Command::new("/opt/apps/sculta/forma");
+                cmd.args([
+                    "eval", "--scene", "--out", glb, "--render", png, "--size", "512", "--view", "quad", "--json", scene,
+                ]);
+                match run_and_measure(cmd, "forma") {
+                    Ok((rc, ms, peak_rss, out_s, err_s)) => {
+                        let glb_b = fs::metadata(glb).map(|m| m.len()).unwrap_or(0);
+                        let png_b = fs::metadata(png).map(|m| m.len()).unwrap_or(0);
+                        let snip: String = out_s.chars().take(400).collect();
+                        let esnip: String = err_s.chars().take(200).collect();
+                        format!(
+                            "{{\"rc\":{},\"ms\":{},\"peak_rss_mb\":{},\"glb_bytes\":{},\"png_bytes\":{},\"out\":\"{}\",\"stderr\":\"{}\"}}\n",
+                            rc, ms, peak_rss, glb_b, png_b, json_escape(&snip), json_escape(&esnip)
+                        )
+                    }
+                    Err(e) => format!("{{\"rc\":-1,\"error\":\"{}\"}}\n", json_escape(&e.to_string())),
                 }
             }
             "CHROMIUM_TEST" => {
@@ -632,6 +688,8 @@ fn main() {
                 let _ = mount_chromium();
             } else if app == "obscura" {
                 let _ = mount_obscura();
+            } else if app == "sculta" {
+                let _ = mount_sculta();
             }
         }
     }

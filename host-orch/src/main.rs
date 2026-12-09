@@ -283,7 +283,8 @@ impl ProxyContext {
         out_req.push_str("\r\n");
 
         if self.use_pool {
-            if let Some(mut pooled) = self.pool.lock().await.pop() {
+            let maybe_pooled = self.pool.lock().await.pop();
+            if let Some(mut pooled) = maybe_pooled {
                 let try_pooled: io::Result<Vec<u8>> = async {
                     pooled.write_all(out_req.as_bytes()).await?;
                     if !extra_body.is_empty() {

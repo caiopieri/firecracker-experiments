@@ -91,6 +91,7 @@ jobs:
             artifacts/blender-ultra.sqsh*
             artifacts/chromium.sqsh*
             artifacts/obscura.sqsh*
+            artifacts/sculta.sqsh*
             ~/.cargo/registry
             guest-init/target
             host-orch/target
