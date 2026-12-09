@@ -425,11 +425,12 @@ def spawn_tenant_sandbox(
     }
     state.tenant_cgroups[tid] = cg_dir
 
+    safe_host = f"sb-{tid.replace('_', '-')}"
     ns_script = os.path.join(t_dir, "ns_setup.sh")
     with open(ns_script, "w") as f:
         f.write(f"""#!/bin/sh
 set -e
-hostname "sb-{tid}"
+hostname "{safe_host}"
 mkdir -p "{merged}/proc" "{merged}/dev" "{merged}/tmp" "{merged}/run" "{merged}/mnt/user"
 mount -t tmpfs -o size=64m,mode=0755 tmpfs "{merged}/dev"
 mknod -m 0666 "{merged}/dev/null" c 1 3
