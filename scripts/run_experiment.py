@@ -98,7 +98,7 @@ def make_app_handler(state: AppState):
         def do_POST(self):
             if self.path == "/login":
                 self.send_response(200)
-                self.send_header("Set-Cookie", f"session_id={VALID_TOKEN}; Path=/; HttpOnly")
+                self.send_header("Set-Cookie", f"session_id={VALID_TOKEN}; Path=/; Max-Age=86400; HttpOnly")
                 self.end_headers()
                 self.wfile.write(b"LOGIN_OK")
                 return
