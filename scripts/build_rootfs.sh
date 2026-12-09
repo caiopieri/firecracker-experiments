@@ -25,7 +25,15 @@ if [[ ! -f "${ART_DIR}/vmlinux" ]]; then
   S3_URL="https://s3.amazonaws.com/spec.ccfc.min"
   KERNEL_KEY="$(curl -fsSL "${S3_URL}?list-type=2&prefix=firecracker-ci/${CI_VERSION}/${ARCH}/vmlinux-" \
     | grep -oP "(?<=<Key>)(firecracker-ci/${CI_VERSION}/${ARCH}/vmlinux-[0-9]+\.[0-9]+\.[0-9]{1,3})(?=</Key>)" \
-    | sort -V | tail -n 1)"
+    | sort -V | tail -n 1 || true)"
+  if [[ -z "${KERNEL_KEY}" ]]; then
+    LATEST_CI_PREFIX="$(curl -fsSL "${S3_URL}?list-type=2&prefix=firecracker-ci/&delimiter=/" \
+      | grep -oP "(?<=<Prefix>)(firecracker-ci/v[0-9]+\.[0-9]+/)(?=</Prefix>)" \
+      | sort -V | tail -n 1)"
+    KERNEL_KEY="$(curl -fsSL "${S3_URL}?list-type=2&prefix=${LATEST_CI_PREFIX}${ARCH}/vmlinux-" \
+      | grep -oP "(?<=<Key>)(${LATEST_CI_PREFIX}${ARCH}/vmlinux-[0-9]+\.[0-9]+\.[0-9]{1,3})(?=</Key>)" \
+      | sort -V | tail -n 1)"
+  fi
   echo "==> Downloading kernel: ${KERNEL_KEY}"
   curl -fsSL -o "${ART_DIR}/vmlinux" "${S3_URL}/${KERNEL_KEY}"
 fi
