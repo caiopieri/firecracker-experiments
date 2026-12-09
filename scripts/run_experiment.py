@@ -256,8 +256,8 @@ def main():
     cg_dir = "/sys/fs/cgroup/fc_exp_poc"
 
     app_state = AppState()
-    server = http.server.ThreadingHTTPServer(("172.16.0.1", 8080), make_app_handler(app_state))
     setup_tap()
+    server = http.server.ThreadingHTTPServer(("172.16.0.1", 8080), make_app_handler(app_state))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     results = {"host": host_info, "isolation": "Firecracker MicroVM (KVM) + Read-Only Base Image + Virtio User Disk + cgroups v2"}
