@@ -8,13 +8,14 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.request
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ART_DIR = os.path.join(ROOT_DIR, "artifacts")
 RUN_DIR = "/tmp/fc_exp_run"
-R2_DIR = os.path.join(RUN_DIR, "r2_bucket")
-
-VALID_TOKEN = "fc_secret_session_2026"
+FAKE_R2_DIR = "/tmp/fake_r2"
+GUEST_URL = "http://172.16.0.2:9000"
+VALID_TOKEN = "ok_123"
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -44,39 +45,48 @@ def fc_api(sock_path, method, path, body=None):
     return raw
 
 
-class ExperimentState:
+def guest_call(method, path, timeout=300):
+    req = urllib.request.Request(f"{GUEST_URL}{path}", method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def wait_for_guest(timeout_s=30):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            return guest_call("GET", "/ping", timeout=2)
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError("Guest control server did not become ready in time")
+
+
+class AppState:
     def __init__(self):
-        self.click_count = 0
-        self.blender_start_evt = threading.Event()
-        self.active_done_evt = threading.Event()
-        self.wakeup_done_evt = threading.Event()
-        self.active_meta = {}
-        self.wakeup_meta = {}
+        self.counter = 0
 
 
-def make_handler(state: ExperimentState):
+def make_app_handler(state: AppState):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
 
         def do_GET(self):
-            if self.path == "/health":
+            if self.path == "/app":
+                html = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Agent Elastic Computer PoC</title></head>
+<body>
+  <h1>Agent App</h1>
+  <button id="btn-login" onclick="fetch('/login',{method:'POST',credentials:'include'}).then(r=>r.text()).then(t=>document.getElementById('auth-status').innerText=t)">Login</button>
+  <button id="btn-action" onclick="fetch('/action',{method:'POST',credentials:'include'}).then(r=>r.text()).then(t=>{document.getElementById('action-status').innerText=t; const m=t.match(/total=(\\d+)/); if(m) document.getElementById('counter').innerText=m[1];})">Executar Ação</button>
+  <div>Auth: <span id="auth-status">ANON</span></div>
+  <div>Action: <span id="action-status">NONE</span></div>
+  <div>Contador: <span id="counter">0</span></div>
+</body>
+</html>""".encode("utf-8")
                 self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"OK")
-                return
-            if self.path == "/":
-                html = (
-                    "<!doctype html><html><body>"
-                    "<button id='btn-click' onclick=\""
-                    "fetch('/click',{method:'POST',credentials:'include'})"
-                    ".then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)"
-                    "\">Click</button>"
-                    "<div id='status'>READY</div>"
-                    "</body></html>"
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(html)
                 return
@@ -90,37 +100,18 @@ def make_handler(state: ExperimentState):
                 self.end_headers()
                 self.wfile.write(b"LOGIN_OK")
                 return
-
-            if self.path == "/click":
+            if self.path == "/action":
                 cookies = self.headers.get("Cookie", "")
                 if f"session_id={VALID_TOKEN}" not in cookies:
                     self.send_response(401)
                     self.end_headers()
                     self.wfile.write(b"UNAUTHORIZED")
                     return
-                state.click_count += 1
+                state.counter += 1
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(f"CLICK_OK total={state.click_count}".encode("utf-8"))
+                self.wfile.write(f"ACTION_OK total={state.counter}".encode("utf-8"))
                 return
-
-            if self.path == "/phase":
-                length = int(self.headers.get("Content-Length", "0"))
-                data = json.loads(self.rfile.read(length).decode("utf-8"))
-                ev = data.get("event")
-                if ev == "blender_start":
-                    state.blender_start_evt.set()
-                elif ev == "active_done":
-                    state.active_meta = data
-                    state.active_done_evt.set()
-                elif ev == "wakeup_done":
-                    state.wakeup_meta = data
-                    state.wakeup_done_evt.set()
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"ACK")
-                return
-
             self.send_response(404)
             self.end_headers()
 
@@ -142,7 +133,7 @@ def cleanup_tap():
     run_cmd(["ip", "link", "del", "tap0"], check=False)
 
 
-def create_ext4(path, size_mb=128):
+def create_ext4(path, size_mb=256):
     with open(path, "wb") as f:
         f.truncate(size_mb * 1024 * 1024)
     run_cmd(["mkfs.ext4", "-F", path])
@@ -154,17 +145,19 @@ def read_proc_ticks(pid):
     return int(parts[13]) + int(parts[14])
 
 
-def read_proc_rss_mb(pid):
-    with open(f"/proc/{pid}/status", "r") as f:
-        for line in f:
-            if line.startswith("VmRSS:"):
-                kb = int(line.split()[1])
-                return round(kb / 1024.0, 2)
-    return 0.0
+def read_cgroup_usage_usec(cg_dir):
+    stat_path = os.path.join(cg_dir, "cpu.stat")
+    try:
+        with open(stat_path, "r") as f:
+            for line in f:
+                if line.startswith("usage_usec "):
+                    return int(line.split()[1])
+    except Exception:
+        pass
+    return None
 
 
-def setup_cgroup(pid, quota_us):
-    cg_dir = "/sys/fs/cgroup/fc_exp"
+def setup_cgroup(cg_dir, pid, quota_us):
     try:
         os.makedirs(cg_dir, exist_ok=True)
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
@@ -178,21 +171,21 @@ def setup_cgroup(pid, quota_us):
             f.write(str(pid))
         return True
     except Exception as e:
-        print(f"WARN: cgroup cpu.max unavailable ({e})")
+        print(f"WARN: cgroup setup failed ({e})")
         return False
 
 
-def update_cgroup_quota(quota_us):
-    cg_file = "/sys/fs/cgroup/fc_exp/cpu.max"
+def set_cgroup_quota(cg_dir, quota_us):
     try:
-        with open(cg_file, "w") as f:
+        with open(os.path.join(cg_dir, "cpu.max"), "w") as f:
             f.write(f"{quota_us} 100000")
         return True
-    except Exception:
+    except Exception as e:
+        print(f"WARN: set_cgroup_quota failed ({e})")
         return False
 
 
-def start_microvm(sock_path, user_disk_path, phase, log_path):
+def start_microvm(sock_path, user_disk_path, vcpus, log_path):
     if os.path.exists(sock_path):
         os.unlink(sock_path)
     fc_bin = os.path.join(ART_DIR, "firecracker")
@@ -208,13 +201,13 @@ def start_microvm(sock_path, user_disk_path, phase, log_path):
         time.sleep(0.05)
 
     fc_api(sock_path, "PUT", "/machine-config", {
-        "vcpu_count": 4,
-        "mem_size_mib": 1024,
+        "vcpu_count": vcpus,
+        "mem_size_mib": 1536,
         "smt": False,
     })
     fc_api(sock_path, "PUT", "/boot-source", {
         "kernel_image_path": os.path.join(ART_DIR, "vmlinux"),
-        "boot_args": f"console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init experiment_phase={phase}",
+        "boot_args": "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init",
     })
     fc_api(sock_path, "PUT", "/drives/rootfs", {
         "drive_id": "rootfs",
@@ -237,72 +230,123 @@ def start_microvm(sock_path, user_disk_path, phase, log_path):
     return proc, log_f
 
 
+def inspect_host():
+    uname = run_cmd(["uname", "-a"]).stdout.strip()
+    nproc = int(run_cmd(["nproc"]).stdout.strip())
+    free_h = run_cmd(["free", "-h"]).stdout.strip()
+    kvm = run_cmd(["ls", "-la", "/dev/kvm"]).stdout.strip()
+    cg2 = run_cmd(["bash", "-c", "mount | grep cgroup2"], check=False).stdout.strip()
+    return {
+        "uname": uname,
+        "nproc": nproc,
+        "free_h": free_h,
+        "kvm": kvm,
+        "cgroup2": cg2,
+    }
+
+
 def main():
     shutil.rmtree(RUN_DIR, ignore_errors=True)
-    os.makedirs(R2_DIR, exist_ok=True)
+    shutil.rmtree(FAKE_R2_DIR, ignore_errors=True)
+    os.makedirs(RUN_DIR, exist_ok=True)
+    os.makedirs(FAKE_R2_DIR, exist_ok=True)
 
-    state = ExperimentState()
-    server = http.server.ThreadingHTTPServer(("172.16.0.1", 8080), make_handler(state))
+    host_info = inspect_host()
+    max_vcpus = host_info["nproc"]
+    cg_dir = "/sys/fs/cgroup/fc_exp_poc"
+
+    app_state = AppState()
+    server = http.server.ThreadingHTTPServer(("172.16.0.1", 8080), make_app_handler(app_state))
     setup_tap()
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    srv_thread.start()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    results = {}
+    results = {"host": host_info, "isolation": "Firecracker MicroVM (KVM) + Read-Only Base Image + Virtio User Disk + cgroups v2"}
     try:
-        # ---------------- PHASE 1: ACTIVE (MicroVM 1) ----------------
-        print("==> [Phase 1] Starting MicroVM 1 (Active)...")
+        # 1. Sandbox 1 creation + CoW disk check
+        print("==> [Step 1] Creating Sandbox 1 (Firecracker MicroVM)...")
+        base_img = os.path.join(ART_DIR, "base-rootfs.ext4")
+        base_actual_mb = round(int(run_cmd(["du", "-s", "--block-size=1M", base_img]).stdout.split()[0]), 2)
         disk1 = os.path.join(RUN_DIR, "user-disk-1.ext4")
-        create_ext4(disk1, 128)
+        t_s1 = time.monotonic()
+        create_ext4(disk1, 256)
         sock1 = os.path.join(RUN_DIR, "fc1.sock")
-        t_boot1 = time.monotonic()
-        fc1, log1 = start_microvm(sock1, disk1, "active", os.path.join(ART_DIR, "vm1.log"))
-        cgroup_ok = setup_cgroup(fc1.pid, 100000)  # 1 vCPU during Chrome browsing
+        fc1, log1 = start_microvm(sock1, disk1, max_vcpus, os.path.join(ART_DIR, "vm1.log"))
+        wait_for_guest(timeout_s=45)
+        sandbox1_create_ms = round((time.monotonic() - t_s1) * 1000.0, 2)
+        disk1_actual_mb = round(int(run_cmd(["du", "-s", "--block-size=1M", disk1]).stdout.split()[0]), 2)
+        cgroup_ok = setup_cgroup(cg_dir, fc1.pid, 100000)
 
-        if not state.blender_start_evt.wait(timeout=90):
-            raise RuntimeError("Timeout waiting for blender_start from MicroVM 1")
-        if cgroup_ok:
-            update_cgroup_quota(400000)  # Burst to 4 vCPUs for Blender CPU render
-
-        if not state.active_done_evt.wait(timeout=120):
-            raise RuntimeError("Timeout waiting for active_done from MicroVM 1")
-
-        active_rss_mb = read_proc_rss_mb(fc1.pid)
-        t_active_0 = read_proc_ticks(fc1.pid)
-        time.sleep(0.3)
-        active_ticks = read_proc_ticks(fc1.pid) - t_active_0
-
-        results["phase1_active"] = {
-            "boot_to_done_ms": round((time.monotonic() - t_boot1) * 1000.0, 2),
-            "cgroup_burst_enabled": cgroup_ok,
-            "active_ticks_300ms": active_ticks,
-            "host_rss_mb": active_rss_mb,
-            **state.active_meta,
+        results["step1_base_and_sandbox1"] = {
+            "base_image_actual_mb": base_actual_mb,
+            "sandbox1_create_ms": sandbox1_create_ms,
+            "sandbox1_extra_disk_mb": disk1_actual_mb,
+            "cgroup_v2_attached": cgroup_ok,
         }
-        print(f"    Active OK: {results['phase1_active']}")
+        print("   ", results["step1_base_and_sandbox1"])
 
-        # ---------------- PHASE 2: WARM PAUSE (MicroVM 1) ----------------
-        print("==> [Phase 2] Testing Firecracker Warm Pause & Resume...")
+        # 2. Active state: Chromium + Xvfb + authenticated session
+        print("==> [Step 2] Active Chromium navigation & login...")
+        step2_res = guest_call("POST", "/step2_chrome_active")
+        results["step2_active_chrome"] = step2_res
+        print("   ", step2_res)
+
+        # 3. Elastic CPU Burst + Blender render
+        print("==> [Step 3] Blender render: 1 core vs live burst...")
+        set_cgroup_quota(cg_dir, 100000)
+        b_1core = guest_call("POST", "/step3_blender?mode=1core")
+
+        set_cgroup_quota(cg_dir, max_vcpus * 100000)
+        b_burst = guest_call("POST", "/step3_blender?mode=burst")
+
+        # Reduce back to 0.25 core
+        set_cgroup_quota(cg_dir, 25000)
+        speedup = round(b_1core["render_ms"] / b_burst["render_ms"], 2) if b_burst["render_ms"] > 0 else None
+        results["step3_blender_burst"] = {
+            "render_1core_ms": b_1core["render_ms"],
+            "render_burst_ms": b_burst["render_ms"],
+            "burst_vcpus": max_vcpus,
+            "speedup_x": speedup,
+            "render_burst_sha256": b_burst["output_sha256"],
+        }
+        print("   ", results["step3_blender_burst"])
+
+        # 4. Warm Pause (5s measurement) & Warm Resume
+        print("==> [Step 4] Warm Pause (5s measurement) & Resume...")
         tp0 = time.monotonic()
         fc_api(sock1, "PATCH", "/vm", {"state": "Paused"})
         pause_us = round((time.monotonic() - tp0) * 1_000_000.0, 2)
 
-        t_pause_0 = read_proc_ticks(fc1.pid)
-        time.sleep(0.4)
-        paused_ticks = read_proc_ticks(fc1.pid) - t_pause_0
+        u0 = read_cgroup_usage_usec(cg_dir)
+        t0_ticks = read_proc_ticks(fc1.pid)
+        time.sleep(5.0)
+        u1 = read_cgroup_usage_usec(cg_dir)
+        t1_ticks = read_proc_ticks(fc1.pid)
+        paused_ticks = t1_ticks - t0_ticks
+        paused_usec = (u1 - u0) if (u0 is not None and u1 is not None) else None
+        paused_cpu_pct = round((paused_usec / (5_000_000.0 * max_vcpus)) * 100.0, 4) if paused_usec is not None else 0.0
 
         tr0 = time.monotonic()
         fc_api(sock1, "PATCH", "/vm", {"state": "Resumed"})
         resume_us = round((time.monotonic() - tr0) * 1_000_000.0, 2)
+        ping_after = guest_call("GET", "/ping")
+        resume_e2e_ms = round((time.monotonic() - tr0) * 1000.0, 2)
 
-        results["phase2_warm_pause"] = {
+        results["step4_warm_pause"] = {
             "pause_latency_us": pause_us,
-            "paused_ticks_400ms": paused_ticks,
-            "resume_latency_us": resume_us,
+            "paused_duration_s": 5.0,
+            "paused_cgroup_usage_usec": paused_usec,
+            "paused_proc_ticks": paused_ticks,
+            "paused_cpu_percent": paused_cpu_pct,
+            "resume_api_latency_us": resume_us,
+            "resume_e2e_http_ms": resume_e2e_ms,
+            "page_url_preserved": ping_after.get("page_url"),
         }
-        print(f"    Warm Pause OK: {results['phase2_warm_pause']}")
+        print("   ", results["step4_warm_pause"])
 
-        # ---------------- PHASE 3: COLD HIBERNATE ----------------
-        print("==> [Phase 3] Cold Hibernate (destroying MicroVM 1, archiving /mnt/user to R2)...")
+        # 5. Cold Hibernate
+        print("==> [Step 5] Cold Hibernate (closing Chrome cleanly, zstd -> /tmp/fake_r2/, destroying Sandbox 1)...")
+        th0 = time.monotonic()
+        shut_res = guest_call("POST", "/step5_shutdown")
         fc1.terminate()
         fc1.wait(timeout=10)
         log1.close()
@@ -312,67 +356,100 @@ def main():
         mnt1 = os.path.join(RUN_DIR, "mnt1")
         os.makedirs(mnt1, exist_ok=True)
         run_cmd(["mount", "-o", "loop", disk1, mnt1])
-        archive_path = os.path.join(R2_DIR, "agent-1-state.tar.zst")
-        tc0 = time.monotonic()
-        run_cmd(["tar", "--zstd", "-cf", archive_path, "-C", mnt1, "."])
-        compress_ms = round((time.monotonic() - tc0) * 1000.0, 2)
+        # Copy phase-1 visual artifacts for workflow upload
+        for fn in ("step1_active.png", "render_1core.png", "render_burst.png"):
+            src = os.path.join(mnt1, fn)
+            if os.path.exists(src):
+                shutil.copy2(src, os.path.join(ART_DIR, fn))
 
-        raw_bytes = int(run_cmd(["du", "-sb", mnt1]).stdout.split()[0])
+        archive_path = os.path.join(FAKE_R2_DIR, "sandbox1.tar.zst")
+        run_cmd(["tar", "--zstd", "-cf", archive_path, "-C", mnt1, "."])
         run_cmd(["umount", mnt1])
         os.unlink(disk1)
+        hibernate_ms = round((time.monotonic() - th0) * 1000.0, 2)
 
-        results["phase3_cold_hibernate"] = {
+        raw_bytes = shut_res["user_dir_bytes"]
+        comp_bytes = os.path.getsize(archive_path)
+        results["step5_cold_hibernate"] = {
             "raw_user_bytes": raw_bytes,
-            "compressed_r2_bytes": os.path.getsize(archive_path),
-            "compress_ms": compress_ms,
-            "vm1_alive": False,
+            "compressed_zstd_bytes": comp_bytes,
+            "compression_ratio": round(raw_bytes / comp_bytes, 2) if comp_bytes > 0 else None,
+            "hibernate_total_ms": hibernate_ms,
+            "sandbox1_alive": False,
         }
-        print(f"    Cold Hibernate OK: {results['phase3_cold_hibernate']}")
+        print("   ", results["step5_cold_hibernate"])
 
-        # ---------------- PHASE 4: WAKE-UP (MicroVM 2) ----------------
-        print("==> [Phase 4] Wake-up in MicroVM 2 (simulating another bare-metal node)...")
+        # 6. Wake-up in Sandbox 2
+        print("==> [Step 6] Wake-up in Sandbox 2 without re-login...")
+        tw0 = time.monotonic()
         disk2 = os.path.join(RUN_DIR, "user-disk-2.ext4")
-        create_ext4(disk2, 128)
+        create_ext4(disk2, 256)
         mnt2 = os.path.join(RUN_DIR, "mnt2")
         os.makedirs(mnt2, exist_ok=True)
         run_cmd(["mount", "-o", "loop", disk2, mnt2])
-        tw0 = time.monotonic()
         run_cmd(["tar", "--zstd", "-xf", archive_path, "-C", mnt2])
-        extract_ms = round((time.monotonic() - tw0) * 1000.0, 2)
         run_cmd(["umount", mnt2])
 
         sock2 = os.path.join(RUN_DIR, "fc2.sock")
-        t_boot2 = time.monotonic()
-        fc2, log2 = start_microvm(sock2, disk2, "wakeup", os.path.join(ART_DIR, "vm2.log"))
-        if not state.wakeup_done_evt.wait(timeout=90):
-            raise RuntimeError("Timeout waiting for wakeup_done from MicroVM 2")
-        wakeup_total_ms = round((time.monotonic() - t_boot2) * 1000.0, 2)
-        fc2.wait(timeout=15)
+        fc2, log2 = start_microvm(sock2, disk2, max_vcpus, os.path.join(ART_DIR, "vm2.log"))
+        wait_for_guest(timeout_s=45)
+        wake_res = guest_call("POST", "/step6_wakeup")
+        wakeup_total_ms = round((time.monotonic() - tw0) * 1000.0, 2)
+
+        fc2.terminate()
+        fc2.wait(timeout=10)
         log2.close()
 
-        sha_match = (
-            state.active_meta.get("blend_sha256") == state.wakeup_meta.get("blend_sha256")
-            and state.active_meta.get("assets_sha256") == state.wakeup_meta.get("assets_sha256")
-        )
+        run_cmd(["mount", "-o", "loop", disk2, mnt2])
+        s6_src = os.path.join(mnt2, "step6_woken.png")
+        if os.path.exists(s6_src):
+            shutil.copy2(s6_src, os.path.join(ART_DIR, "step6_woken.png"))
+        run_cmd(["umount", mnt2])
 
-        results["phase4_wakeup"] = {
-            "extract_r2_ms": extract_ms,
-            "vm2_boot_and_verify_ms": wakeup_total_ms,
-            "sha256_integrity_match": sha_match,
-            **state.wakeup_meta,
+        sha_ok = (wake_res["render_burst_sha256"] == b_burst["output_sha256"])
+        results["step6_wakeup"] = {
+            "wakeup_total_ms": wakeup_total_ms,
+            "counter": wake_res["counter"],
+            "action_status": wake_res["action_status"],
+            "sha256_match": sha_ok,
         }
-        print(f"    Wake-up OK: {results['phase4_wakeup']}")
+        print("   ", results["step6_wakeup"])
 
-        assert state.active_meta.get("login") == "LOGIN_OK"
-        assert state.active_meta.get("click") == "CLICK_OK total=1"
-        assert state.wakeup_meta.get("click") == "CLICK_OK total=2"
-        assert paused_ticks == 0, f"Expected 0 CPU ticks while paused, got {paused_ticks}"
-        assert sha_match, "SHA-256 mismatch after Cold Hibernate -> Wake-up!"
+        assert step2_res["counter"] == "1"
+        assert wake_res["counter"] == "2"
+        assert paused_ticks == 0
+        assert sha_ok
 
-        out_json = os.path.join(ART_DIR, "results.json")
-        with open(out_json, "w") as f:
+        with open(os.path.join(ART_DIR, "results.json"), "w") as f:
             json.dump(results, f, indent=2)
-        print(f"\n==> ALL ASSERTIONS PASSED! Results written to {out_json}")
+
+        report_md = f"""## PoC: Computador Elástico de Agente com Custo Zero no Ocioso
+
+### 1. Máquina & Camada de Isolamento
+- **Kernel / OS:** `{host_info['uname']}`
+- **vCPUs:** `{max_vcpus}` | **KVM:** `{host_info['kvm']}`
+- **Isolamento usado:** `{results['isolation']}`
+
+### 2. Métricas Reais Medidas
+
+| Etapa | Métrica | Valor Medido |
+| :--- | :--- | :--- |
+| **Base Compartilhada** | Imagem base `read-only` (Chromium + Xvfb + Playwright + Blender) | `{base_actual_mb} MB` |
+| **Sandbox 1 (Ativo)** | Criação + boot da MicroVM 1 | `{sandbox1_create_ms} ms` |
+| **Sandbox 1 (CoW/Disco)** | Disco extra alocado no Sandbox 1 (sem duplicar binários base) | `{disk1_actual_mb} MB` |
+| **Chromium (Passo 2)** | Login + clique autenticado (`Contador = {step2_res['counter']}`) + screenshot | `{step2_res['elapsed_ms']} ms` |
+| **Blender (1 núcleo)** | Render `640x480` Cycles (`cpu.max = 100000 100000`) | `{b_1core['render_ms']} ms` |
+| **Blender (Burst {max_vcpus} núcleos)** | Render `640x480` Cycles ao vivo (`cpu.max = {max_vcpus*100000} 100000`) | `{b_burst['render_ms']} ms` (**{speedup}x** speedup) |
+| **Warm Pause (Firecracker)** | Latência `PATCH /vm Paused` | `{pause_us} µs` |
+| **Warm Pause (5s ocioso)** | CPU% real em 5s (`usage_usec={paused_usec}`, `proc_ticks={paused_ticks}`) | `{paused_cpu_pct}%` |
+| **Warm Resume** | Latência `PATCH /vm Resumed` / HTTP ping pós-resume | `{resume_us} µs` / `{resume_e2e_ms} ms` |
+| **Cold Hibernate** | Bruto `/mnt/user` → `zstd` (`/tmp/fake_r2/sandbox1.tar.zst`) | `{round(raw_bytes/1024/1024, 2)} MB` → `{round(comp_bytes/1024/1024, 2)} MB` (`{results['step5_cold_hibernate']['compression_ratio']}x`) em `{hibernate_ms} ms` |
+| **Wake-up (Sandbox 2)** | Restauração + boot MicroVM 2 + clique sem relogar (`Contador = {wake_res['counter']}`) | `{wakeup_total_ms} ms` |
+| **Integridade** | SHA-256 `render_burst.png` idêntico após Cold Hibernate → Wake-up | `{sha_ok}` |
+"""
+        with open(os.path.join(ART_DIR, "report.md"), "w") as f:
+            f.write(report_md)
+        print("\n==> ALL POC ASSERTIONS PASSED!")
 
     finally:
         server.shutdown()

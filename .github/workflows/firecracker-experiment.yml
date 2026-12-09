@@ -1,4 +1,4 @@
-name: Firecracker 3-State Lifecycle Experiment
+name: Firecracker 3-State Lifecycle PoC
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
     branches: [main]
 
 jobs:
-  firecracker-experiment:
+  firecracker-poc:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -14,9 +14,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify KVM availability
+      - name: Inspect hardware, kernel, KVM & cgroups v2
         run: |
+          uname -a
+          nproc
+          free -h
           ls -la /dev/kvm
+          mount | grep cgroup2 || true
           sudo chmod 666 /dev/kvm
 
       - name: Install host dependencies
@@ -24,31 +28,29 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y zstd e2fsprogs
 
-      - name: Build Firecracker binary, kernel & Debian rootfs (Chromium + Xvfb + Blender)
+      - name: Build Firecracker binary, kernel & Debian rootfs (Chromium + Xvfb + Playwright + Blender)
         run: sudo bash scripts/build_rootfs.sh
 
-      - name: Run 3-state Firecracker lifecycle experiment
+      - name: Run 6-step Firecracker PoC
         run: sudo python3 scripts/run_experiment.py
 
-      - name: Publish summary
+      - name: Publish Markdown report to Job Summary
         if: always()
         run: |
-          echo "### Firecracker 3-State Lifecycle Results" >> "$GITHUB_STEP_SUMMARY"
-          if [ -f artifacts/results.json ]; then
-            echo '```json' >> "$GITHUB_STEP_SUMMARY"
-            cat artifacts/results.json >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if [ -f artifacts/report.md ]; then
+            cat artifacts/report.md >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "results.json was not generated — check vm1.log / vm2.log." >> "$GITHUB_STEP_SUMMARY"
+            echo "report.md was not generated — check vm1.log / vm2.log." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload logs and results
+      - name: Upload PoC report, screenshots, and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: firecracker-experiment-results
+          name: firecracker-poc-results
           path: |
+            artifacts/report.md
             artifacts/results.json
-            artifacts/vm1.log
-            artifacts/vm2.log
+            artifacts/*.png
+            artifacts/*.log
           if-no-files-found: ignore

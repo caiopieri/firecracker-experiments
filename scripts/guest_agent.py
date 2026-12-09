@@ -1,100 +1,16 @@
 #!/usr/bin/env python3
 import hashlib
+import http.server
 import json
 import os
 import subprocess
-import sys
 import time
-import urllib.request
-import websocket
+import urllib.parse
+from playwright.sync_api import sync_playwright
 
 SERVER_URL = "http://172.16.0.1:8080"
 USER_DIR = "/mnt/user"
-CHROME_PROFILE = os.path.join(USER_DIR, "chrome")
-
-
-def notify_host(endpoint, payload):
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        f"{SERVER_URL}{endpoint}",
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return resp.read().decode("utf-8")
-
-
-def wait_for_server():
-    for _ in range(50):
-        try:
-            with urllib.request.urlopen(f"{SERVER_URL}/health", timeout=1) as resp:
-                if resp.status == 200:
-                    return
-        except Exception:
-            time.sleep(0.1)
-    raise RuntimeError("Host web server did not become ready")
-
-
-def start_xvfb_and_chromium():
-    os.makedirs(CHROME_PROFILE, exist_ok=True)
-    xvfb = subprocess.Popen(
-        ["Xvfb", ":99", "-screen", "0", "1280x720x24", "-nolisten", "tcp"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    time.sleep(0.5)
-    env = os.environ.copy()
-    env["DISPLAY"] = ":99"
-    chrome = subprocess.Popen(
-        [
-            "chromium",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--user-data-dir={CHROME_PROFILE}",
-            "--remote-debugging-port=9222",
-            f"{SERVER_URL}/",
-        ],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    ws_url = None
-    for _ in range(100):
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:9222/json", timeout=1) as r:
-                tabs = json.loads(r.read().decode("utf-8"))
-                for t in tabs:
-                    if t.get("type") == "page" and "webSocketDebuggerUrl" in t:
-                        ws_url = t["webSocketDebuggerUrl"]
-                        break
-            if ws_url:
-                break
-        except Exception:
-            time.sleep(0.1)
-    if not ws_url:
-        raise RuntimeError("Chromium CDP endpoint did not start")
-    return xvfb, chrome, ws_url
-
-
-def cdp_eval(ws, expr, msg_id=1):
-    ws.send(json.dumps({
-        "id": msg_id,
-        "method": "Runtime.evaluate",
-        "params": {
-            "expression": expr,
-            "awaitPromise": True,
-            "returnByValue": True,
-        },
-    }))
-    while True:
-        raw = ws.recv()
-        msg = json.loads(raw)
-        if msg.get("id") == msg_id:
-            return msg.get("result", {}).get("result", {}).get("value")
+CHROME_PROFILE = os.path.join(USER_DIR, "chrome-profile")
 
 
 def sha256_file(path):
@@ -108,111 +24,166 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def run_active_phase():
-    wait_for_server()
-    xvfb, chrome, ws_url = start_xvfb_and_chromium()
-    ws = websocket.create_connection(ws_url, timeout=15)
-    try:
-        # Wait for page DOM ready
-        time.sleep(0.5)
-        login_res = cdp_eval(
-            ws,
-            "fetch('/login', {method: 'POST', credentials: 'include'}).then(r => r.text())",
-            1,
+class GuestState:
+    def __init__(self):
+        self.pw = None
+        self.context = None
+        self.page = None
+        self.xvfb = None
+
+    def ensure_xvfb(self):
+        if self.xvfb is None:
+            self.xvfb = subprocess.Popen(
+                ["Xvfb", ":99", "-screen", "0", "1280x720x24", "-nolisten", "tcp"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            os.environ["DISPLAY"] = ":99"
+            time.sleep(0.5)
+
+    def launch_chrome(self):
+        self.ensure_xvfb()
+        os.makedirs(CHROME_PROFILE, exist_ok=True)
+        self.pw = sync_playwright().start()
+        self.context = self.pw.chromium.launch_persistent_context(
+            user_data_dir=CHROME_PROFILE,
+            executable_path="/usr/bin/chromium",
+            headless=False,
+            args=[
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
+            viewport={"width": 1280, "height": 720},
         )
-        click_res = cdp_eval(
-            ws,
-            "document.getElementById('btn-click').click(); "
-            "new Promise(res => setTimeout(async () => { "
-            "  res(document.getElementById('status').innerText); "
-            "}, 300));",
-            2,
-        )
-        print(f"GUEST_ACTIVE login={login_res} click={click_res}")
-    finally:
-        ws.close()
-        chrome.terminate()
-        chrome.wait(timeout=5)
-        xvfb.terminate()
+        self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
 
-    # Notify host to burst vCPUs before Blender render
-    notify_host("/phase", {"event": "blender_start"})
-    t0 = time.monotonic()
-    subprocess.run(
-        ["blender", "-b", "--factory-startup", "-P", "/opt/render_test.py"],
-        check=True,
-    )
-    render_ms = (time.monotonic() - t0) * 1000.0
-
-    blend_path = os.path.join(USER_DIR, "project.blend")
-    render_path = os.path.join(USER_DIR, "render.png")
-    # Also create a deterministic ~1MB artifact if blend is smaller
-    payload_path = os.path.join(USER_DIR, "project_assets.bin")
-    with open(payload_path, "wb") as f:
-        f.write(os.urandom(1024 * 1024))
-
-    meta = {
-        "event": "active_done",
-        "login": login_res,
-        "click": click_res,
-        "render_ms": round(render_ms, 2),
-        "blend_bytes": os.path.getsize(blend_path),
-        "blend_sha256": sha256_file(blend_path),
-        "render_bytes": os.path.getsize(render_path),
-        "assets_sha256": sha256_file(payload_path),
-    }
-    notify_host("/phase", meta)
-
-    # Stay alive in a controlled CPU-active loop until host pauses/terminates us
-    while True:
-        _ = sum(i * i for i in range(10000))
-        if os.path.exists("/tmp/stop_guest"):
-            break
-        time.sleep(0.01)
+    def close_chrome(self):
+        if self.context is not None:
+            self.context.close()
+            self.context = None
+            self.page = None
+        if self.pw is not None:
+            self.pw.stop()
+            self.pw = None
+        subprocess.run(["sync"], check=False)
 
 
-def run_wakeup_phase():
-    wait_for_server()
-    xvfb, chrome, ws_url = start_xvfb_and_chromium()
-    ws = websocket.create_connection(ws_url, timeout=15)
-    try:
-        time.sleep(0.5)
-        # Click WITHOUT calling /login — must reuse persisted Chromium cookies!
-        click_res = cdp_eval(
-            ws,
-            "document.getElementById('btn-click').click(); "
-            "new Promise(res => setTimeout(() => { "
-            "  res(document.getElementById('status').innerText); "
-            "}, 300));",
-            1,
-        )
-        print(f"GUEST_WAKEUP click={click_res}")
-    finally:
-        ws.close()
-        chrome.terminate()
-        chrome.wait(timeout=5)
-        xvfb.terminate()
+STATE = GuestState()
 
-    blend_path = os.path.join(USER_DIR, "project.blend")
-    render_path = os.path.join(USER_DIR, "render.png")
-    payload_path = os.path.join(USER_DIR, "project_assets.bin")
 
-    meta = {
-        "event": "wakeup_done",
-        "click": click_res,
-        "blend_bytes": os.path.getsize(blend_path),
-        "blend_sha256": sha256_file(blend_path),
-        "render_bytes": os.path.getsize(render_path),
-        "assets_sha256": sha256_file(payload_path),
-    }
-    notify_host("/phase", meta)
+class ControlHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/ping":
+            url = STATE.page.url if STATE.page is not None else None
+            self.send_json(200, {"status": "alive", "page_url": url})
+            return
+        self.send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/step2_chrome_active":
+            t0 = time.monotonic()
+            STATE.launch_chrome()
+            p = STATE.page
+            p.goto(f"{SERVER_URL}/app", wait_until="networkidle")
+            p.click("#btn-login")
+            p.wait_for_function("document.getElementById('auth-status').innerText.includes('LOGIN_OK')")
+            p.click("#btn-action")
+            p.wait_for_function("document.getElementById('counter').innerText.trim() === '1'")
+            shot = os.path.join(USER_DIR, "step1_active.png")
+            p.screenshot(path=shot)
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            self.send_json(200, {
+                "auth_status": p.inner_text("#auth-status"),
+                "counter": p.inner_text("#counter"),
+                "screenshot": shot,
+                "screenshot_bytes": os.path.getsize(shot),
+                "elapsed_ms": elapsed_ms,
+            })
+            return
+
+        if parsed.path == "/step3_blender":
+            mode = qs.get("mode", ["1core"])[0]
+            t0 = time.monotonic()
+            subprocess.run(
+                [
+                    "blender",
+                    "--background",
+                    "--factory-startup",
+                    "--python",
+                    "/opt/render_test.py",
+                    "--",
+                    mode,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+            )
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            out_file = os.path.join(USER_DIR, f"render_{mode}.png")
+            res = {
+                "mode": mode,
+                "render_ms": elapsed_ms,
+                "output_file": out_file,
+                "output_bytes": os.path.getsize(out_file),
+                "output_sha256": sha256_file(out_file),
+                "blend_bytes": os.path.getsize(os.path.join(USER_DIR, "cena.blend")),
+            }
+            self.send_json(200, res)
+            return
+
+        if parsed.path == "/step5_shutdown":
+            STATE.close_chrome()
+            du_out = subprocess.check_output(["du", "-sb", USER_DIR], text=True).split()[0]
+            self.send_json(200, {"status": "closed", "user_dir_bytes": int(du_out)})
+            return
+
+        if parsed.path == "/step6_wakeup":
+            t0 = time.monotonic()
+            STATE.launch_chrome()
+            p = STATE.page
+            # Navigate directly to /app WITHOUT calling /login!
+            p.goto(f"{SERVER_URL}/app", wait_until="networkidle")
+            p.click("#btn-action")
+            p.wait_for_function("document.getElementById('counter').innerText.trim() === '2'")
+            shot = os.path.join(USER_DIR, "step6_woken.png")
+            p.screenshot(path=shot)
+            counter_val = p.inner_text("#counter")
+            action_msg = p.inner_text("#action-status")
+            STATE.close_chrome()
+            burst_path = os.path.join(USER_DIR, "render_burst.png")
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            self.send_json(200, {
+                "counter": counter_val,
+                "action_status": action_msg,
+                "screenshot": shot,
+                "screenshot_bytes": os.path.getsize(shot),
+                "render_burst_sha256": sha256_file(burst_path),
+                "elapsed_ms": elapsed_ms,
+            })
+            return
+
+        self.send_json(404, {"error": "unknown endpoint"})
 
 
 if __name__ == "__main__":
-    phase = sys.argv[1] if len(sys.argv) > 1 else "active"
-    if phase == "active":
-        run_active_phase()
-    elif phase == "wakeup":
-        run_wakeup_phase()
-    else:
-        raise ValueError(f"Unknown phase: {phase}")
+    STATE.ensure_xvfb()
+    server = http.server.HTTPServer(("0.0.0.0", 9000), ControlHandler)
+    print("GUEST_AGENT_READY port=9000", flush=True)
+    server.serve_forever()

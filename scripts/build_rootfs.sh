@@ -50,7 +50,7 @@ FROM debian:bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
-    python3-websocket \
+    python3-pip \
     curl \
     iproute2 \
     zstd \
@@ -60,6 +60,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     procps \
     util-linux \
+    && pip install --no-cache-dir --break-system-packages playwright \
     && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /mnt/user /opt /tmp /run /dev/shm \
     && chmod 1777 /tmp /dev/shm
@@ -104,24 +105,7 @@ ip route add default via 172.16.0.1
 mkdir -p /mnt/user
 mount /dev/vdb /mnt/user
 
-PHASE="active"
-for arg in $(cat /proc/cmdline); do
-  case "$arg" in
-    experiment_phase=*)
-      PHASE="${arg#experiment_phase=}"
-      ;;
-  esac
-done
-
-echo "==> Guest init starting phase=${PHASE}"
-python3 /opt/guest_agent.py "${PHASE}"
-RC=$?
-
-sync
-umount /mnt/user || true
-sync
-echo "==> Guest init finished phase=${PHASE} rc=${RC}"
-echo o > /proc/sysrq-trigger || reboot -f
+exec python3 /opt/guest_agent.py
 EOF
 chmod +x "${ROOTFS_DIR}/sbin/init"
 
