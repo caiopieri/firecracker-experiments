@@ -58,3 +58,58 @@ jobs:
             artifacts/*.png
             artifacts/*.log
           if-no-files-found: ignore
+
+  rust-optimizations-10-11:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify KVM & UFFD availability
+        run: |
+          ls -la /dev/kvm /dev/userfaultfd || true
+          sudo chmod 666 /dev/kvm
+          sudo chmod 666 /dev/userfaultfd 2>/dev/null || true
+
+      - name: Install build & network-scale dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            musl-tools zstd lz4 squashfs-tools e2fsprogs \
+            bc flex bison libelf-dev libssl-dev \
+            nftables iptables clang llvm iproute2
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Build ultra-base.sqsh (Rust musl PID 1), blender-ultra.sqsh, chromium.sqsh, vmlinux-slim & host-orch
+        run: |
+          sudo env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" bash scripts/build_ultra.sh
+
+      - name: Run Step 10 (Ultra-Minimal Rust + SquashFS + virtio-vsock + Slim Kernel)
+        run: sudo python3 scripts/run_etapa10.py
+
+      - name: Run Step 11 (Host Rust Orchestrator, tokio Proxy, fastcdc+blake3, UFFD, nftables/eBPF, Balloon, Paused Pool)
+        run: sudo python3 scripts/run_etapa11.py
+
+      - name: Publish Steps 10-11 report to Job Summary
+        if: always()
+        run: |
+          if [ -f artifacts/report_10_11.md ]; then
+            cat artifacts/report_10_11.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "report_10_11.md was not generated — check logs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Steps 10-11 results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firecracker-optimizations-10-11
+          path: |
+            artifacts/report_10_11.md
+            artifacts/etapa10_results.json
+            artifacts/etapa11_results.json
+            artifacts/ultra_meta.json
+            artifacts/*.log
+          if-no-files-found: ignore

@@ -1,0 +1,533 @@
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const VSOCK_PORT_CTRL: u32 = 5200;
+const VSOCK_PORT_HOTMOUNT: u32 = 5201;
+const VSOCK_PORT_PROXY: u32 = 5202;
+const HOST_CID: u32 = 2;
+
+static BALLOON_HOG: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+
+fn hog() -> &'static Mutex<Vec<Vec<u8>>> {
+    BALLOON_HOG.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|_| CString::new("").unwrap())
+}
+
+fn do_mount(src: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: Option<&str>) -> io::Result<()> {
+    let _ = fs::create_dir_all(target);
+    let c_src = cstr(src);
+    let c_tgt = cstr(target);
+    let c_fs = cstr(fstype);
+    let c_data = data.map(cstr);
+    let ptr = c_data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr() as *const libc::c_void);
+    let rc = unsafe { libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), flags, ptr) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn ensure_mount_ignore_busy(src: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: Option<&str>) {
+    if let Err(e) = do_mount(src, target, fstype, flags, data) {
+        if e.raw_os_error() != Some(libc::EBUSY) {
+            eprintln!("mount {target} ({fstype}) failed: {e}");
+        }
+    }
+}
+
+fn is_mounted(mountpoint: &str) -> bool {
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        let needle = format!(" {mountpoint} ");
+        return mounts.lines().any(|l| l.contains(&needle));
+    }
+    false
+}
+
+fn mount_size_mb(mountpoint: &str) -> u64 {
+    if !is_mounted(mountpoint) {
+        return 0;
+    }
+    let c_path = cstr(mountpoint);
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc == 0 {
+        ((st.f_blocks as u128 * st.f_frsize as u128) / (1024 * 1024)) as u64
+    } else {
+        0
+    }
+}
+
+fn bring_up_lo() {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return;
+    }
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    ifr.ifr_name[0] = b'l' as libc::c_char;
+    ifr.ifr_name[1] = b'o' as libc::c_char;
+    unsafe {
+        if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifr) == 0 {
+            ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as i16;
+            libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &mut ifr);
+        }
+        libc::close(fd);
+    }
+}
+
+fn vsock_listen(port: u32) -> io::Result<RawFd> {
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_port = port;
+    addr.svm_cid = libc::VMADDR_CID_ANY;
+    let rc = unsafe {
+        libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_vm as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    if unsafe { libc::listen(fd, 128) } != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    Ok(fd)
+}
+
+fn vsock_connect(cid: u32, port: u32) -> io::Result<fs::File> {
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_port = port;
+    addr.svm_cid = cid;
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_vm as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+fn read_manifest_apps() -> Vec<String> {
+    let mut apps = Vec::new();
+    if let Ok(raw) = fs::read_to_string("/mnt/user/.sandbox_manifest.json") {
+        if raw.contains("\"blender\"") {
+            apps.push("blender".to_string());
+        }
+        if raw.contains("\"chromium\"") {
+            apps.push("chromium".to_string());
+        }
+    }
+    apps
+}
+
+fn update_manifest_app(app: &str) {
+    let mut apps = read_manifest_apps();
+    if !apps.iter().any(|a| a == app) {
+        apps.push(app.to_string());
+    }
+    apps.sort();
+    let quoted: Vec<String> = apps.iter().map(|a| format!("\"{a}\"")).collect();
+    let content = format!("{{\"mounted_apps\":[{}]}}\n", quoted.join(","));
+    let _ = fs::write("/mnt/user/.sandbox_manifest.json", content);
+}
+
+fn mount_blender() -> io::Result<()> {
+    if !Path::new("/opt/apps/blender/blender.bin").exists() {
+        do_mount("/dev/vdc", "/opt/apps/blender", "squashfs", libc::MS_RDONLY, None)?;
+    }
+    Ok(())
+}
+
+fn mount_chromium() -> io::Result<()> {
+    if !is_mounted("/dev/shm") {
+        do_mount("tmpfs", "/dev/shm", "tmpfs", 0, Some("size=512m,mode=1777"))?;
+    }
+    if !Path::new("/opt/apps/chromium_ro/usr").exists() {
+        do_mount("/dev/vdd", "/opt/apps/chromium_ro", "squashfs", libc::MS_RDONLY, None)?;
+    }
+    if !is_mounted("/opt/apps/chromium_env") {
+        let _ = fs::create_dir_all("/tmp/chr_u");
+        let _ = fs::create_dir_all("/tmp/chr_w");
+        do_mount(
+            "overlay",
+            "/opt/apps/chromium_env",
+            "overlay",
+            0,
+            Some("lowerdir=/opt/apps/chromium_ro,upperdir=/tmp/chr_u,workdir=/tmp/chr_w"),
+        )?;
+        let _ = fs::create_dir_all("/opt/apps/chromium_env/tmp");
+        let _ = unsafe { libc::chmod(cstr("/opt/apps/chromium_env/tmp").as_ptr(), 0o1777) };
+        let _ = fs::create_dir_all("/opt/apps/chromium_env/dev/shm");
+        let _ = fs::create_dir_all("/opt/apps/chromium_env/proc");
+        let _ = fs::create_dir_all("/opt/apps/chromium_env/mnt/user");
+        do_mount("/proc", "/opt/apps/chromium_env/proc", "none", libc::MS_BIND, None)?;
+        do_mount("/dev", "/opt/apps/chromium_env/dev", "none", libc::MS_BIND, None)?;
+        do_mount("/dev/shm", "/opt/apps/chromium_env/dev/shm", "none", libc::MS_BIND, None)?;
+        do_mount("/mnt/user", "/opt/apps/chromium_env/mnt/user", "none", libc::MS_BIND, None)?;
+        let _ = fs::write("/opt/apps/chromium_env/etc/hosts", "127.0.0.1 localhost\n");
+    }
+    Ok(())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn start_tcp_to_vsock_bridge() {
+    thread::spawn(|| {
+        let listener = match TcpListener::bind("127.0.0.1:3128") {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        for conn in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let vs = match vsock_connect(HOST_CID, VSOCK_PORT_PROXY) {
+                    Ok(f) => f,
+                    Err(_) => return,
+                };
+                let mut tcp_r = match conn.try_clone() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                let mut tcp_w = conn;
+                let vs_dup = unsafe { libc::dup(vs.as_raw_fd()) };
+                if vs_dup < 0 {
+                    return;
+                }
+                let mut vs_r = vs;
+                let mut vs_w = unsafe { fs::File::from_raw_fd(vs_dup) };
+
+                let t1 = thread::spawn(move || {
+                    let _ = io::copy(&mut tcp_r, &mut vs_w);
+                    let _ = unsafe { libc::shutdown(vs_w.as_raw_fd(), libc::SHUT_WR) };
+                });
+                let _ = io::copy(&mut vs_r, &mut tcp_w);
+                let _ = tcp_w.shutdown(std::net::Shutdown::Write);
+                let _ = t1.join();
+            });
+        }
+    });
+}
+
+fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
+    let f = unsafe { fs::File::from_raw_fd(stream_fd) };
+    let mut writer = match f.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(f);
+    let mut line = String::new();
+    while match reader.read_line(&mut line) {
+        Ok(n) => n > 0,
+        Err(_) => false,
+    } {
+        let cmd = line.trim().to_string();
+        line.clear();
+        if cmd.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let resp = match parts[0] {
+            "PING" => {
+                let uptime_ms: f64 = fs::read_to_string("/proc/uptime")
+                    .ok()
+                    .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+                    .map(|u| (u * 1000.0 * 100.0).round() / 100.0)
+                    .unwrap_or(0.0);
+                let mut ifaces = Vec::new();
+                if let Ok(entries) = fs::read_dir("/sys/class/net") {
+                    for e in entries.flatten() {
+                        if let Some(n) = e.file_name().to_str() {
+                            ifaces.push(format!("\"{}\"", json_escape(n)));
+                        }
+                    }
+                }
+                ifaces.sort();
+                let apps: Vec<String> = read_manifest_apps().into_iter().map(|a| format!("\"{a}\"")).collect();
+                let shm_mb = mount_size_mb("/dev/shm");
+                let tmp_mb = mount_size_mb("/tmp");
+                format!(
+                    "{{\"ok\":true,\"init_us\":{},\"kernel_uptime_ms\":{},\"profile\":\"{}\",\"net_ifaces\":[{}],\"shm_mb\":{},\"tmp_mb\":{},\"mounted_apps\":[{}]}}\n",
+                    init_us, uptime_ms, json_escape(profile), ifaces.join(","), shm_mb, tmp_mb, apps.join(",")
+                )
+            }
+            "HOTMOUNT" => {
+                let app = parts.get(1).copied().unwrap_or("");
+                let t0 = Instant::now();
+                let mut err_msg = String::new();
+                match vsock_connect(HOST_CID, VSOCK_PORT_HOTMOUNT) {
+                    Ok(mut hf) => {
+                        let _ = hf.write_all(format!("{app}\n").as_bytes());
+                        let mut hbr = BufReader::new(hf);
+                        let mut ack = String::new();
+                        let _ = hbr.read_line(&mut ack);
+                        if ack.trim() != "OK" {
+                            err_msg = format!("host hotmount ack: {}", ack.trim());
+                        }
+                    }
+                    Err(e) => err_msg = format!("vsock hotmount connect failed: {e}"),
+                }
+                if err_msg.is_empty() {
+                    let res = match app {
+                        "blender" => mount_blender(),
+                        "chromium" => mount_chromium(),
+                        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown app")),
+                    };
+                    if let Err(e) = res {
+                        err_msg = format!("guest mount {app} failed: {e}");
+                    } else {
+                        update_manifest_app(app);
+                    }
+                }
+                let us = t0.elapsed().as_micros();
+                let shm_mb = mount_size_mb("/dev/shm");
+                if err_msg.is_empty() {
+                    format!("{{\"ok\":true,\"app\":\"{}\",\"hotmount_us\":{},\"shm_mb\":{}}}\n", json_escape(app), us, shm_mb)
+                } else {
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err_msg))
+                }
+            }
+            "BLENDER_VER" => {
+                let t0 = Instant::now();
+                let out = Command::new("/opt/apps/blender/glibc/ld-linux-x86-64.so.2")
+                    .args([
+                        "--library-path",
+                        "/opt/apps/blender/lib:/opt/apps/blender/glibc",
+                        "/opt/apps/blender/blender.bin",
+                        "--background",
+                        "--version",
+                    ])
+                    .output();
+                let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                match out {
+                    Ok(o) => {
+                        let txt = String::from_utf8_lossy(&o.stdout);
+                        let first = txt.lines().next().unwrap_or("").trim();
+                        format!("{{\"rc\":{},\"ms\":{},\"version\":\"{}\"}}\n", o.status.code().unwrap_or(-1), ms, json_escape(first))
+                    }
+                    Err(e) => format!("{{\"rc\":-1,\"ms\":{},\"error\":\"{}\"}}\n", ms, json_escape(&e.to_string())),
+                }
+            }
+            "CHROMIUM_TEST" => {
+                let url = parts.get(1).copied().unwrap_or("http://api.authorized.local/app");
+                let t0 = Instant::now();
+                let mut cmd = Command::new("/usr/bin/chromium");
+                cmd.args([
+                    "--headless=new",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--proxy-server=http://127.0.0.1:3128",
+                    "--user-data-dir=/mnt/user/ultra-chrome",
+                    "--dump-dom",
+                    url,
+                ]);
+                cmd.env("HOME", "/tmp");
+                cmd.env("TMPDIR", "/tmp");
+                unsafe {
+                    cmd.pre_exec(|| {
+                        let root = cstr("/opt/apps/chromium_env");
+                        if libc::chroot(root.as_ptr()) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if libc::chdir(cstr("/").as_ptr()) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let out = cmd.output();
+                let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                match out {
+                    Ok(o) => {
+                        let dom = String::from_utf8_lossy(&o.stdout);
+                        let snippet: String = dom.chars().take(400).collect();
+                        let err_s: String = String::from_utf8_lossy(&o.stderr).chars().take(200).collect();
+                        format!(
+                            "{{\"rc\":{},\"ms\":{},\"dom_snippet\":\"{}\",\"stderr\":\"{}\"}}\n",
+                            o.status.code().unwrap_or(-1), ms, json_escape(&snippet), json_escape(&err_s)
+                        )
+                    }
+                    Err(e) => format!("{{\"rc\":-1,\"ms\":{},\"error\":\"{}\"}}\n", ms, json_escape(&e.to_string())),
+                }
+            }
+            "VSOCK_HTTP" => {
+                let url = parts.get(1).copied().unwrap_or("http://api.authorized.local/v1/secret");
+                let tok = parts.get(2).copied().unwrap_or("DUMMY_API_TOKEN");
+                let host = url
+                    .strip_prefix("http://")
+                    .unwrap_or(url)
+                    .split('/')
+                    .next()
+                    .unwrap_or("api.authorized.local");
+
+                let mut status_code = 0i32;
+                let mut body = String::new();
+                if let Ok(mut vf) = vsock_connect(HOST_CID, VSOCK_PORT_PROXY) {
+                    let req = format!(
+                        "GET {url} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = vf.write_all(req.as_bytes());
+                    let mut raw = String::new();
+                    let _ = vf.read_to_string(&mut raw);
+                    if let Some((hdr, b)) = raw.split_once("\r\n\r\n") {
+                        status_code = hdr
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .and_then(|c| c.parse::<i32>().ok())
+                            .unwrap_or(0);
+                        body = b.trim().to_string();
+                    }
+                }
+                let direct_err = match TcpStream::connect_timeout(
+                    &"169.254.169.254:80".parse::<SocketAddr>().unwrap(),
+                    Duration::from_millis(200),
+                ) {
+                    Ok(_) => "UNEXPECTED_CONNECT".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                format!(
+                    "{{\"status\":{},\"body\":\"{}\",\"direct_ssrf_err\":\"{}\"}}\n",
+                    status_code, json_escape(&body), json_escape(&direct_err)
+                )
+            }
+            "MEM_ALLOC" => {
+                let mb: usize = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(64);
+                let mut buf = vec![0u8; mb * 1024 * 1024];
+                for i in (0..buf.len()).step_by(4096) {
+                    buf[i] = 0x55;
+                }
+                hog().lock().unwrap().push(buf);
+                let rss_pages = fs::read_to_string("/proc/self/statm")
+                    .ok()
+                    .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+                    .unwrap_or(0);
+                format!("{{\"ok\":true,\"alloc_mb\":{},\"guest_rss_mb\":{}}}\n", mb, (rss_pages * 4096) / (1024 * 1024))
+            }
+            "MEM_FREE" => {
+                hog().lock().unwrap().clear();
+                let rss_pages = fs::read_to_string("/proc/self/statm")
+                    .ok()
+                    .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+                    .unwrap_or(0);
+                format!("{{\"ok\":true,\"guest_rss_mb\":{}}}\n", (rss_pages * 4096) / (1024 * 1024))
+            }
+            "SHUTDOWN" => {
+                let _ = writer.write_all(b"{\"ok\":true}\n");
+                let _ = writer.flush();
+                unsafe {
+                    libc::sync();
+                    libc::umount(cstr("/mnt/user").as_ptr());
+                    libc::sync();
+                    libc::reboot(libc::RB_POWER_OFF);
+                }
+                break;
+            }
+            _ => "{\"ok\":false,\"error\":\"unknown command\"}\n".to_string(),
+        };
+        if writer.write_all(resp.as_bytes()).is_err() || writer.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn main() {
+    let t0 = Instant::now();
+
+    ensure_mount_ignore_busy("proc", "/proc", "proc", 0, None);
+    ensure_mount_ignore_busy("sysfs", "/sys", "sysfs", 0, None);
+    ensure_mount_ignore_busy("devtmpfs", "/dev", "devtmpfs", 0, None);
+    ensure_mount_ignore_busy("devpts", "/dev/pts", "devpts", 0, None);
+    ensure_mount_ignore_busy("tmpfs", "/run", "tmpfs", 0, Some("size=32m"));
+
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let mut profile = "offline".to_string();
+    for tok in cmdline.split_whitespace() {
+        if let Some(p) = tok.strip_prefix("vm_profile=") {
+            profile = p.to_string();
+        }
+    }
+    if profile == "browser" {
+        ensure_mount_ignore_busy("tmpfs", "/tmp", "tmpfs", 0, Some("size=256m"));
+        ensure_mount_ignore_busy("tmpfs", "/dev/shm", "tmpfs", 0, Some("size=512m,mode=1777"));
+    } else {
+        ensure_mount_ignore_busy("tmpfs", "/tmp", "tmpfs", 0, Some("size=64m"));
+    }
+
+    bring_up_lo();
+
+    if Path::new("/dev/vdb").exists() {
+        let _ = do_mount("/dev/vdb", "/mnt/user", "ext4", 0, None);
+        for app in read_manifest_apps() {
+            if app == "blender" && Path::new("/dev/vdc").exists() {
+                let _ = mount_blender();
+            } else if app == "chromium" && Path::new("/dev/vdd").exists() {
+                let _ = mount_chromium();
+            }
+        }
+    }
+
+    start_tcp_to_vsock_bridge();
+
+    let listen_fd = vsock_listen(VSOCK_PORT_CTRL).expect("vsock listen failed");
+    let init_us = t0.elapsed().as_micros();
+
+    loop {
+        let client_fd = unsafe { libc::accept(listen_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if client_fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let prof_clone = profile.clone();
+        thread::spawn(move || handle_client(client_fd, init_us, &prof_clone));
+    }
+}
