@@ -77,6 +77,7 @@ cp "${ROOT_DIR}/scripts/guest_agent.py" "${ROOTFS_DIR}/opt/guest_agent.py"
 cp "${ROOT_DIR}/scripts/render_test.py" "${ROOTFS_DIR}/opt/render_test.py"
 chmod +x "${ROOTFS_DIR}/opt/guest_agent.py"
 
+rm -f "${ROOTFS_DIR}/sbin/init"
 cat > "${ROOTFS_DIR}/sbin/init" <<'EOF'
 #!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -124,9 +125,9 @@ echo o > /proc/sysrq-trigger || reboot -f
 EOF
 chmod +x "${ROOTFS_DIR}/sbin/init"
 
-# Create 2500M sparse ext4 image
+# Create 3000M sparse ext4 image
 IMG="${ART_DIR}/base-rootfs.ext4"
-truncate -s 2500M "${IMG}"
+truncate -s 3000M "${IMG}"
 mkfs.ext4 -d "${ROOTFS_DIR}" -F "${IMG}" >/dev/null
 rm -rf "${ROOTFS_DIR}"
 
