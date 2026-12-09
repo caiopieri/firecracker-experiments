@@ -34,6 +34,7 @@ def create_scene():
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = False
     scene.cycles.samples = 16
     scene.render.resolution_x = 640
     scene.render.resolution_y = 480
@@ -47,6 +48,7 @@ def render_to(out_name):
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = False
     scene.cycles.samples = 16
     scene.render.resolution_x = 640
     scene.render.resolution_y = 480
