@@ -192,13 +192,16 @@ fn mount_chromium() -> io::Result<()> {
         let _ = unsafe { libc::chmod(cstr("/opt/apps/chromium_env/tmp").as_ptr(), 0o1777) };
         let _ = fs::create_dir_all("/opt/apps/chromium_env/dev/shm");
         let _ = fs::create_dir_all("/opt/apps/chromium_env/proc");
+        let _ = fs::create_dir_all("/opt/apps/chromium_env/sys");
         let _ = fs::create_dir_all("/opt/apps/chromium_env/mnt/user");
         do_mount("/proc", "/opt/apps/chromium_env/proc", "none", libc::MS_BIND, None)?;
+        do_mount("/sys", "/opt/apps/chromium_env/sys", "none", libc::MS_BIND, None)?;
         do_mount("/dev", "/opt/apps/chromium_env/dev", "none", libc::MS_BIND, None)?;
         do_mount("/dev/shm", "/opt/apps/chromium_env/dev/shm", "none", libc::MS_BIND, None)?;
         let _ = unsafe { libc::chmod(cstr("/opt/apps/chromium_env/dev/shm").as_ptr(), 0o1777) };
         do_mount("/mnt/user", "/opt/apps/chromium_env/mnt/user", "none", libc::MS_BIND, None)?;
         let _ = fs::write("/opt/apps/chromium_env/etc/hosts", "127.0.0.1 localhost\n");
+        let _ = fs::write("/opt/apps/chromium_env/etc/resolv.conf", "nameserver 127.0.0.1\n");
     }
     Ok(())
 }
@@ -419,12 +422,19 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                         "--background",
                         "--version",
                     ])
+                    .env("BLENDER_SYSTEM_DATAFILES", "/opt/apps/blender/3.6/datafiles")
+                    .env("BLENDER_SYSTEM_SCRIPTS", "/opt/apps/blender/3.6/scripts")
                     .output();
                 let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
                 match out {
                     Ok(o) => {
                         let txt = String::from_utf8_lossy(&o.stdout);
-                        let first = txt.lines().next().unwrap_or("").trim();
+                        let first = txt
+                            .lines()
+                            .map(|l| l.trim())
+                            .find(|l| l.starts_with("Blender "))
+                            .or_else(|| txt.lines().map(|l| l.trim()).find(|l| !l.is_empty()))
+                            .unwrap_or("");
                         format!("{{\"rc\":{},\"ms\":{},\"version\":\"{}\"}}\n", o.status.code().unwrap_or(-1), ms, json_escape(first))
                     }
                     Err(e) => format!("{{\"rc\":-1,\"ms\":{},\"error\":\"{}\"}}\n", ms, json_escape(&e.to_string())),
@@ -438,6 +448,11 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                     "--ozone-platform=headless",
                     "--no-sandbox",
                     "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-background-networking",
+                    "--disable-sync",
+                    "--disable-breakpad",
                     "--proxy-server=http://127.0.0.1:3128",
                     "--user-data-dir=/mnt/user/ultra-chrome",
                     "--dump-dom",
@@ -445,6 +460,8 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                 ]);
                 cmd.env("HOME", "/tmp");
                 cmd.env("TMPDIR", "/tmp");
+                cmd.env("XDG_CONFIG_HOME", "/tmp");
+                cmd.env("XDG_CACHE_HOME", "/tmp");
                 unsafe {
                     cmd.pre_exec(|| {
                         let root = cstr("/opt/apps/chromium_env");

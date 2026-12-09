@@ -655,43 +655,52 @@ extern "C" fn on_term(_sig: libc::c_int) {
 }
 
 fn recv_mappings_and_uffd(stream: &StdUnixStream) -> io::Result<(Vec<GuestRegionMapping>, i32)> {
-    let mut buf = vec![0u8; 4096];
-    let mut cmsg_buf = vec![0u8; unsafe { libc::CMSG_SPACE((std::mem::size_of::<i32>() * 2) as u32) } as usize];
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr() as *mut c_void,
-        iov_len: buf.len(),
-    };
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut c_void;
-    msg.msg_controllen = cmsg_buf.len();
+    for attempt in 0..5 {
+        let mut buf = vec![0u8; 4096];
+        let mut cmsg_buf = vec![0u8; unsafe { libc::CMSG_SPACE((std::mem::size_of::<i32>() * 2) as u32) } as usize];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut c_void,
+            iov_len: buf.len(),
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut c_void;
+        msg.msg_controllen = cmsg_buf.len();
 
-    let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
-    if n <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    buf.truncate(n as usize);
-    let json_str = String::from_utf8_lossy(&buf);
-    let regions: Vec<GuestRegionMapping> = serde_json::from_str(&json_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("regions parse: {e}")))?;
-
-    let mut uffd_fd = -1;
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data_ptr = libc::CMSG_DATA(cmsg) as *const i32;
-                uffd_fd = *data_ptr;
-                break;
+        let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
+        if n <= 0 {
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
             }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate(n as usize);
+        let json_str = String::from_utf8_lossy(&buf);
+        let regions: Vec<GuestRegionMapping> = serde_json::from_str(&json_str)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("regions parse: {e}")))?;
+
+        let mut uffd_fd = -1;
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let data_ptr = libc::CMSG_DATA(cmsg) as *const i32;
+                    uffd_fd = *data_ptr;
+                    break;
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        if uffd_fd >= 0 {
+            return Ok((regions, uffd_fd));
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
-    if uffd_fd < 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "no uffd fd received"));
-    }
-    Ok((regions, uffd_fd))
+    Err(io::Error::new(io::ErrorKind::InvalidData, "no uffd fd received after retries"))
 }
 
 fn write_uffd_stats(
@@ -853,7 +862,25 @@ fn run_uffd_handler(sock_path: &str, memfile_path: &str, stats_path: &str, prefe
                                 served = true;
                             } else {
                                 let err = io::Error::last_os_error().raw_os_error();
-                                if err == Some(libc::EEXIST) {
+                                if err == Some(libc::EEXIST) && count > 1 && cp.copy <= 0 {
+                                    let mut cp1 = UffdioCopy {
+                                        dst: page_addr,
+                                        src: src_addr,
+                                        len: page_sz,
+                                        mode: 0,
+                                        copy: 0,
+                                    };
+                                    let irc1 = unsafe { libc::ioctl(uffd_fd, UFFDIO_COPY as _, &mut cp1) };
+                                    if irc1 == 0 {
+                                        bitmaps[ri][page_idx] = true;
+                                        pages_faulted += 1;
+                                        total_fault_ns += ft0.elapsed().as_nanos();
+                                        served = true;
+                                    } else if io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                                        bitmaps[ri][page_idx] = true;
+                                        served = true;
+                                    }
+                                } else if err == Some(libc::EEXIST) {
                                     bitmaps[ri][page_idx] = true;
                                     served = true;
                                 } else if err == Some(libc::EAGAIN) {
