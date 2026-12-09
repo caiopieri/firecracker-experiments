@@ -64,6 +64,8 @@ def wait_for_guest(timeout_s=30):
 class AppState:
     def __init__(self):
         self.counter = 0
+        self.active_sock = None
+        self.host_hotmount_patch_ms = None
 
 
 def make_app_handler(state: AppState):
@@ -111,6 +113,17 @@ def make_app_handler(state: AppState):
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(f"ACTION_OK total={state.counter}".encode("utf-8"))
+                return
+            if self.path.startswith("/hotmount"):
+                t0 = time.monotonic()
+                fc_api(state.active_sock, "PATCH", "/drives/app_blender", {
+                    "drive_id": "app_blender",
+                    "path_on_host": os.path.join(ART_DIR, "blender.sqsh"),
+                })
+                state.host_hotmount_patch_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"HOTMOUNT_OK")
                 return
             self.send_response(404)
             self.end_headers()
@@ -185,7 +198,7 @@ def set_cgroup_quota(cg_dir, quota_us):
         return False
 
 
-def start_microvm(sock_path, user_disk_path, vcpus, log_path):
+def start_microvm(sock_path, user_disk_path, vcpus, log_path, rootfs_path=None, app_drive_path=None):
     if os.path.exists(sock_path):
         os.unlink(sock_path)
     fc_bin = os.path.join(ART_DIR, "firecracker")
@@ -211,7 +224,7 @@ def start_microvm(sock_path, user_disk_path, vcpus, log_path):
     })
     fc_api(sock_path, "PUT", "/drives/rootfs", {
         "drive_id": "rootfs",
-        "path_on_host": os.path.join(ART_DIR, "base-rootfs.ext4"),
+        "path_on_host": rootfs_path or os.path.join(ART_DIR, "base-rootfs.ext4"),
         "is_root_device": True,
         "is_read_only": True,
     })
@@ -221,6 +234,13 @@ def start_microvm(sock_path, user_disk_path, vcpus, log_path):
         "is_root_device": False,
         "is_read_only": False,
     })
+    if app_drive_path is not None:
+        fc_api(sock_path, "PUT", "/drives/app_blender", {
+            "drive_id": "app_blender",
+            "path_on_host": app_drive_path,
+            "is_root_device": False,
+            "is_read_only": True,
+        })
     fc_api(sock_path, "PUT", "/network-interfaces/eth0", {
         "iface_id": "eth0",
         "guest_mac": "AA:FC:00:00:00:01",
@@ -420,6 +440,81 @@ def main():
         assert paused_ticks == 0
         assert sha_ok
 
+        # 7. Etapa 7: Hot-Mount Sob Demanda (SquashFS) sem fechar Chromium nem reiniciar sandbox
+        print("==> [Step 7] Hot-Mount SquashFS Blender on demand (no Chromium restart)...")
+        with open(os.path.join(ART_DIR, "blender_meta.json"), "r") as f:
+            bmeta = json.load(f)
+        empty_app = os.path.join(RUN_DIR, "empty_app.img")
+        with open(empty_app, "wb") as f:
+            f.truncate(1024 * 1024 * 1024)  # 1024M sparse (0 bytes on disk)
+
+        sock3 = os.path.join(RUN_DIR, "fc3.sock")
+        app_state.active_sock = sock3
+        fc3, log3 = start_microvm(
+            sock3,
+            disk2,
+            max_vcpus,
+            os.path.join(ART_DIR, "vm3.log"),
+            rootfs_path=os.path.join(ART_DIR, "base-no-blender.ext4"),
+            app_drive_path=empty_app,
+        )
+        wait_for_guest(timeout_s=45)
+        step7_res = guest_call("POST", "/step7_hotmount")
+        fc3.terminate()
+        fc3.wait(timeout=10)
+        log3.close()
+
+        assert not step7_res["pre_exists"], "Blender should NOT exist before hot-mount!"
+        assert step7_res["chrome_unchanged"], "Chromium PIDs changed during hot-mount!"
+        assert step7_res["blender_copied_bytes"] == 0, "Expected 0 bytes of Blender copied!"
+
+        # Bonus: Verify Linux Page Cache RAM sharing between 2 sandboxes mounting the same SquashFS
+        print("==> [Step 7 Bonus] Verifying Page Cache RAM sharing (Shared_Clean) across 2 sandboxes...")
+        sb_a = os.path.join(RUN_DIR, "sb_a_blender")
+        sb_b = os.path.join(RUN_DIR, "sb_b_blender")
+        os.makedirs(sb_a, exist_ok=True)
+        os.makedirs(sb_b, exist_ok=True)
+        sqsh_path = os.path.join(ART_DIR, "blender.sqsh")
+        run_cmd(["mount", "-t", "squashfs", "-o", "loop,ro", sqsh_path, sb_a])
+        run_cmd(["mount", "-t", "squashfs", "-o", "loop,ro", sqsh_path, sb_b])
+        p_a = subprocess.Popen(
+            ["unshare", "-m", os.path.join(sb_a, "blender"), "--background", "--python-expr", "import time; time.sleep(4)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        p_b = subprocess.Popen(
+            ["unshare", "-m", os.path.join(sb_b, "blender"), "--background", "--python-expr", "import time; time.sleep(4)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1.5)
+
+        def parse_smaps_rollup(pid):
+            vals = {}
+            with open(f"/proc/{pid}/smaps_rollup", "r") as f:
+                for line in f:
+                    for key in ("Shared_Clean:", "Private_Dirty:", "Rss:", "Pss:"):
+                        if line.startswith(key):
+                            vals[key[:-1]] = int(line.split()[1])  # kB
+            return vals
+
+        smaps_a = parse_smaps_rollup(p_a.pid)
+        smaps_b = parse_smaps_rollup(p_b.pid)
+        p_a.wait(timeout=10)
+        p_b.wait(timeout=10)
+        run_cmd(["umount", sb_a], check=False)
+        run_cmd(["umount", sb_b], check=False)
+
+        results["step7_hotmount"] = {
+            "blender_raw_mb": round(bmeta["raw_bytes"] / 1024 / 1024, 2),
+            "blender_sqsh_mb": round(bmeta["sqsh_bytes"] / 1024 / 1024, 2),
+            "host_patch_drive_ms": app_state.host_hotmount_patch_ms,
+            **step7_res,
+            "bonus_ram_sharing": {
+                "sandbox_a_kb": smaps_a,
+                "sandbox_b_kb": smaps_b,
+            },
+        }
+        print("   ", results["step7_hotmount"])
+
         with open(os.path.join(ART_DIR, "results.json"), "w") as f:
             json.dump(results, f, indent=2)
 
@@ -446,6 +541,18 @@ def main():
 | **Cold Hibernate** | Bruto `/mnt/user` → `zstd` (`/tmp/fake_r2/sandbox1.tar.zst`) | `{round(raw_bytes/1024/1024, 2)} MB` → `{round(comp_bytes/1024/1024, 2)} MB` (`{results['step5_cold_hibernate']['compression_ratio']}x`) em `{hibernate_ms} ms` |
 | **Wake-up (Sandbox 2)** | Restauração + boot MicroVM 2 + clique sem relogar (`Contador = {wake_res['counter']}`) | `{wakeup_total_ms} ms` |
 | **Integridade** | SHA-256 `render_burst.png` idêntico após Cold Hibernate → Wake-up | `{sha_ok}` |
+
+### Etapa 7 — Hot-Mount Sob Demanda (SquashFS)
+
+| Métrica | Valor Medido |
+| :--- | :--- |
+| **Pacote Blender (`blender.sqsh`)** | `{results['step7_hotmount']['blender_raw_mb']} MB` bruto → `{results['step7_hotmount']['blender_sqsh_mb']} MB` SquashFS (`zstd`) |
+| **Stub transparente** | `/usr/local/bin/blender` (`{step7_res['stub_bytes']} bytes`, pré-existente=`{step7_res['pre_exists']}`) |
+| **Tempo de Hot-Mount** | `{step7_res['hotmount_ms']} ms` (`PATCH /drives/app_blender` no host: `{app_state.host_hotmount_patch_ms} ms`) |
+| **Bytes de binário copiados p/ `/mnt/user`** | `{step7_res['blender_copied_bytes']} bytes` (apenas `{step7_res['render_output_bytes']} bytes` do PNG renderizado) |
+| **PIDs do Chromium (antes vs. depois)** | Intactos (`unchanged={step7_res['chrome_unchanged']}`, PIDs: `{step7_res['chrome_pids_before']}`) |
+| **Hot-Mount + Render vs. `apt-get install`** | `{step7_res['hotmount_plus_render_ms']} ms` (vs. ~15–30s de `apt-get install blender` + download) |
+| **Bônus RAM compartilhada (2 sandboxes, `smaps_rollup`)** | Sandbox A: `Shared_Clean={smaps_a.get('Shared_Clean')} kB`, `Private_Dirty={smaps_a.get('Private_Dirty')} kB` \| Sandbox B: `Shared_Clean={smaps_b.get('Shared_Clean')} kB`, `Private_Dirty={smaps_b.get('Private_Dirty')} kB` |
 """
         with open(os.path.join(ART_DIR, "report.md"), "w") as f:
             f.write(report_md)

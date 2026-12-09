@@ -179,6 +179,57 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        if parsed.path == "/step7_hotmount":
+            STATE.launch_chrome()
+            p = STATE.page
+            p.goto(f"{SERVER_URL}/app", wait_until="networkidle")
+            pids_before = subprocess.check_output(["pgrep", "-f", "/usr/lib/chromium/chromium"], text=True).split()
+            pre_exists = os.path.exists("/opt/apps/blender/blender")
+            stub_bytes = os.path.getsize("/usr/local/bin/blender")
+            du_before = int(subprocess.check_output(["du", "-sb", USER_DIR], text=True).split()[0])
+
+            t0 = time.monotonic()
+            subprocess.run(
+                [
+                    "/usr/local/bin/blender",
+                    "--background",
+                    os.path.join(USER_DIR, "cena.blend"),
+                    "-o",
+                    os.path.join(USER_DIR, "render_hotmount_"),
+                    "-f",
+                    "1",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+            )
+            total_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+            hotmount_ms = None
+            if os.path.exists("/tmp/hotmount_ms"):
+                with open("/tmp/hotmount_ms", "r") as f:
+                    hotmount_ms = float(f.read().strip())
+
+            pids_after = subprocess.check_output(["pgrep", "-f", "/usr/lib/chromium/chromium"], text=True).split()
+            du_after = int(subprocess.check_output(["du", "-sb", USER_DIR], text=True).split()[0])
+            out_png = os.path.join(USER_DIR, "render_hotmount_0001.png")
+            out_bytes = os.path.getsize(out_png)
+            STATE.close_chrome()
+
+            self.send_json(200, {
+                "pre_exists": pre_exists,
+                "stub_bytes": stub_bytes,
+                "chrome_pids_before": pids_before,
+                "chrome_pids_after": pids_after,
+                "chrome_unchanged": (pids_before == pids_after and len(pids_before) > 0),
+                "hotmount_ms": hotmount_ms,
+                "hotmount_plus_render_ms": total_ms,
+                "user_dir_delta_bytes": du_after - du_before,
+                "render_output_bytes": out_bytes,
+                "blender_copied_bytes": max(0, (du_after - du_before) - out_bytes),
+            })
+            return
+
         self.send_json(404, {"error": "unknown endpoint"})
 
 
