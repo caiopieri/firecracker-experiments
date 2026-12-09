@@ -206,8 +206,8 @@ def start_ultra_vm(
         "is_read_only": False,
     })
     if app_blender_path:
-        fc_api(api_sock, "PUT", "/drives/app_blender", {
-            "drive_id": "app_blender",
+        fc_api(api_sock, "PUT", "/drives/app_sculta", {
+            "drive_id": "app_sculta",
             "path_on_host": app_blender_path,
             "is_root_device": False,
             "is_read_only": True,
