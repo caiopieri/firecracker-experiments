@@ -552,7 +552,7 @@ def main():
 | **Bytes de binário copiados p/ `/mnt/user`** | `{step7_res['blender_copied_bytes']} bytes` (apenas `{step7_res['render_output_bytes']} bytes` do PNG renderizado) |
 | **PIDs do Chromium (antes vs. depois)** | Intactos (`unchanged={step7_res['chrome_unchanged']}`, PIDs: `{step7_res['chrome_pids_before']}`) |
 | **Hot-Mount + Render vs. `apt-get install`** | `{step7_res['hotmount_plus_render_ms']} ms` (vs. ~15–30s de `apt-get install blender` + download) |
-| **Bônus RAM compartilhada (2 sandboxes, `smaps_rollup`)** | Sandbox A: `Shared_Clean={smaps_a.get('Shared_Clean')} kB`, `Private_Dirty={smaps_a.get('Private_Dirty')} kB` \| Sandbox B: `Shared_Clean={smaps_b.get('Shared_Clean')} kB`, `Private_Dirty={smaps_b.get('Private_Dirty')} kB` |
+| **Bônus RAM compartilhada (2 sandboxes, `smaps_rollup`)** | Sandbox A: `Shared_Clean={smaps_a.get('Shared_Clean')} kB`, `Private_Dirty={smaps_a.get('Private_Dirty')} kB` | Sandbox B: `Shared_Clean={smaps_b.get('Shared_Clean')} kB`, `Private_Dirty={smaps_b.get('Private_Dirty')} kB` |
 """
         with open(os.path.join(ART_DIR, "report.md"), "w") as f:
             f.write(report_md)

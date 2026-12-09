@@ -121,7 +121,7 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/step3_blender":
             mode = qs.get("mode", ["1core"])[0]
             t0 = time.monotonic()
-            subprocess.run(
+            proc = subprocess.run(
                 [
                     "blender",
                     "--background",
@@ -131,10 +131,13 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
                     "--",
                     mode,
                 ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.STDOUT,
+                capture_output=True,
+                text=True,
             )
+            if proc.returncode != 0:
+                print(f"BLENDER_FAILED rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}", flush=True)
+                self.send_json(500, {"error": "blender_failed", "rc": proc.returncode, "stderr": proc.stderr[-500:]})
+                return
             elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
             out_file = os.path.join(USER_DIR, f"render_{mode}.png")
             res = {
@@ -189,7 +192,7 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
             du_before = int(subprocess.check_output(["du", "-sb", USER_DIR], text=True).split()[0])
 
             t0 = time.monotonic()
-            subprocess.run(
+            proc = subprocess.run(
                 [
                     "/usr/local/bin/blender",
                     "--background",
@@ -199,10 +202,13 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
                     "-f",
                     "1",
                 ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.STDOUT,
+                capture_output=True,
+                text=True,
             )
+            if proc.returncode != 0:
+                print(f"HOTMOUNT_BLENDER_FAILED rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}", flush=True)
+                self.send_json(500, {"error": "blender_hotmount_failed", "rc": proc.returncode, "stderr": proc.stderr[-500:]})
+                return
             total_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
             hotmount_ms = None
