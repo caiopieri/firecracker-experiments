@@ -8,7 +8,7 @@ on:
 jobs:
   firecracker-poc:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -31,8 +31,11 @@ jobs:
       - name: Build Firecracker binary, kernel & Debian rootfs (Chromium + Xvfb + Playwright + Blender)
         run: sudo bash scripts/build_rootfs.sh
 
-      - name: Run 6-step Firecracker PoC
+      - name: Run Steps 1-8 Firecracker PoC (including Production Hardening)
         run: sudo python3 scripts/run_experiment.py
+
+      - name: Run Step 9 Multi-Tenant Simulation (12 concurrent sandboxes, 30s)
+        run: sudo python3 scripts/run_multitenant.py
 
       - name: Publish Markdown report to Job Summary
         if: always()
@@ -40,7 +43,7 @@ jobs:
           if [ -f artifacts/report.md ]; then
             cat artifacts/report.md >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "report.md was not generated — check vm1.log / vm2.log." >> "$GITHUB_STEP_SUMMARY"
+            echo "report.md was not generated — check vm1.log / vm2.log / vm3.log / vm4.log." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload PoC report, screenshots, and logs
@@ -51,6 +54,7 @@ jobs:
           path: |
             artifacts/report.md
             artifacts/results.json
+            artifacts/multitenant_results.json
             artifacts/*.png
             artifacts/*.log
           if-no-files-found: ignore

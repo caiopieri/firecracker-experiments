@@ -8,6 +8,7 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -16,6 +17,10 @@ RUN_DIR = "/tmp/fc_exp_run"
 FAKE_R2_DIR = "/tmp/fake_r2"
 GUEST_URL = "http://172.16.0.2:9000"
 VALID_TOKEN = "ok_123"
+
+# Host-only secret: NEVER placed in guest env, rootfs, or HTTP responses
+REAL_SECRET_KEY = "sk_live_REAL_9f8a7b6c5d4e"
+DUMMY_TOKEN = "DUMMY_API_TOKEN"
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -92,6 +97,42 @@ def make_app_handler(state: AppState):
                 self.end_headers()
                 self.wfile.write(html)
                 return
+
+            if self.path == "/heavy":
+                html = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Heavy Canvas + RAM Stress</title></head>
+<body>
+  <h2 id="info">Initializing...</h2>
+  <canvas id="c" width="1920" height="1080" style="width:640px;height:360px;border:1px solid #444;"></canvas>
+  <script>
+    window.__framesRendered = 0;
+    const bigBuf = new Uint8Array(32 * 1024 * 1024);
+    for (let i = 0; i < bigBuf.length; i += 4096) bigBuf[i] = i & 0xff;
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+    setInterval(() => {
+      const f = ++window.__framesRendered;
+      const g = ctx.createLinearGradient(0, 0, 1920, 1080);
+      g.addColorStop(0, `hsl(${(f * 25) % 360}, 70%, 45%)`);
+      g.addColorStop(1, `hsl(${(f * 25 + 120) % 360}, 70%, 25%)`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 1920, 1080);
+      ctx.fillStyle = '#fff';
+      ctx.font = '48px sans-serif';
+      ctx.fillText(`Frame ${f} | Buffer ${(bigBuf.length / 1048576)}MB`, 40, 80);
+      bigBuf[(f * 4096) % bigBuf.length] = f & 0xff;
+      document.getElementById('info').innerText = `Frames: ${f}`;
+    }, 60);
+  </script>
+</body>
+</html>""".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
             self.send_response(404)
             self.end_headers()
 
@@ -129,6 +170,122 @@ def make_app_handler(state: AppState):
             self.end_headers()
 
     return Handler
+
+
+class UpstreamSecretHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "")
+        if auth == f"Bearer {REAL_SECRET_KEY}":
+            body = json.dumps({"ok": True, "auth_verified": "REAL_KEY_ACCEPTED"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            body = json.dumps({"ok": False, "error": "INVALID_SECRET"}).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+class ProxyAuditState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.audit_log = []
+        self.total_req_bytes = 0
+        self.total_resp_bytes = 0
+
+
+def make_proxy_handler(pstate: ProxyAuditState):
+    class ProxyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _handle_proxy(self, method):
+            parsed = urllib.parse.urlparse(self.path)
+            host = (parsed.hostname or "").lower()
+            req_len = len(self.path) + sum(len(k) + len(v) for k, v in self.headers.items())
+
+            if host != "api.authorized.local":
+                err_body = json.dumps({"error": "SSRF_BLOCKED", "target": self.path}).encode("utf-8")
+                with pstate.lock:
+                    pstate.total_req_bytes += req_len
+                    pstate.total_resp_bytes += len(err_body)
+                    pstate.audit_log.append({
+                        "event": "SSRF_BLOCKED",
+                        "method": method,
+                        "target": self.path,
+                        "status": 403,
+                    })
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_body)))
+                self.end_headers()
+                self.wfile.write(err_body)
+                return
+
+            # Swap DUMMY_API_TOKEN -> REAL_SECRET_KEY in-flight
+            upstream_headers = {}
+            swapped = False
+            for k, v in self.headers.items():
+                if k.lower() == "authorization" and DUMMY_TOKEN in v:
+                    upstream_headers[k] = v.replace(DUMMY_TOKEN, REAL_SECRET_KEY)
+                    swapped = True
+                elif k.lower() not in ("proxy-connection", "host"):
+                    upstream_headers[k] = v
+
+            target_path = parsed.path or "/"
+            if parsed.query:
+                target_path += f"?{parsed.query}"
+
+            conn = http.client.HTTPConnection("127.0.0.1", 8081, timeout=5)
+            conn.request(method, target_path, headers=upstream_headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+            conn.close()
+
+            with pstate.lock:
+                pstate.total_req_bytes += req_len
+                pstate.total_resp_bytes += len(resp_body)
+                pstate.audit_log.append({
+                    "event": "CREDENTIAL_SWAPPED" if swapped else "FORWARDED",
+                    "method": method,
+                    "host": host,
+                    "path": target_path,
+                    "status": resp.status,
+                    "req_bytes": req_len,
+                    "resp_bytes": len(resp_body),
+                })
+
+            self.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() not in ("transfer-encoding", "connection"):
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(resp_body)
+
+        def do_GET(self):
+            self._handle_proxy("GET")
+
+        def do_POST(self):
+            self._handle_proxy("POST")
+
+        def do_CONNECT(self):
+            err = json.dumps({"error": "SSRF_BLOCKED", "target": self.path}).encode("utf-8")
+            with pstate.lock:
+                pstate.audit_log.append({"event": "SSRF_BLOCKED", "method": "CONNECT", "target": self.path, "status": 403})
+            self.send_response(403)
+            self.send_header("Content-Length", str(len(err)))
+            self.end_headers()
+            self.wfile.write(err)
+
+    return ProxyHandler
 
 
 def run_cmd(cmd, check=True):
@@ -170,14 +327,40 @@ def read_cgroup_usage_usec(cg_dir):
     return None
 
 
-def setup_cgroup(cg_dir, pid, quota_us):
+def read_cgroup_billing(cg_dir):
+    out = {}
     try:
-        os.makedirs(cg_dir, exist_ok=True)
-        with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
-            f.write("+cpu")
+        with open(os.path.join(cg_dir, "cpu.stat"), "r") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2 and parts[0] in ("usage_usec", "user_usec", "system_usec", "nr_throttled"):
+                    out[parts[0]] = int(parts[1])
     except Exception:
         pass
+    for mem_file in ("memory.peak", "memory.current"):
+        p = os.path.join(cg_dir, mem_file)
+        if os.path.exists(p):
+            try:
+                val = int(open(p).read().strip())
+                out["memory_peak_bytes"] = val
+                out["memory_peak_mb"] = round(val / 1024.0 / 1024.0, 2)
+                break
+            except Exception:
+                pass
+    return out
+
+
+def setup_cgroup(cg_dir, pid, quota_us):
+    for ctrl in ("+cpu +memory", "+cpu", "+memory"):
+        try:
+            with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
+                f.write(ctrl)
+            if ctrl == "+cpu +memory":
+                break
+        except Exception:
+            pass
     try:
+        os.makedirs(cg_dir, exist_ok=True)
         with open(os.path.join(cg_dir, "cpu.max"), "w") as f:
             f.write(f"{quota_us} 100000")
         with open(os.path.join(cg_dir, "cgroup.procs"), "w") as f:
@@ -215,7 +398,7 @@ def start_microvm(sock_path, user_disk_path, vcpus, log_path, rootfs_path=None, 
 
     fc_api(sock_path, "PUT", "/machine-config", {
         "vcpu_count": vcpus,
-        "mem_size_mib": 1536,
+        "mem_size_mib": 2048,
         "smt": False,
     })
     fc_api(sock_path, "PUT", "/boot-source", {
@@ -265,6 +448,16 @@ def inspect_host():
     }
 
 
+def parse_smaps_rollup(pid):
+    vals = {}
+    with open(f"/proc/{pid}/smaps_rollup", "r") as f:
+        for line in f:
+            for key in ("Shared_Clean:", "Private_Dirty:", "Rss:", "Pss:"):
+                if line.startswith(key):
+                    vals[key[:-1]] = int(line.split()[1])  # kB
+    return vals
+
+
 def main():
     shutil.rmtree(RUN_DIR, ignore_errors=True)
     shutil.rmtree(FAKE_R2_DIR, ignore_errors=True)
@@ -274,11 +467,22 @@ def main():
     host_info = inspect_host()
     max_vcpus = host_info["nproc"]
     cg_dir = "/sys/fs/cgroup/fc_exp_poc"
+    cg_vm4 = "/sys/fs/cgroup/fc_exp_vm4"
 
     app_state = AppState()
+    proxy_state = ProxyAuditState()
     setup_tap()
     server = http.server.ThreadingHTTPServer(("172.16.0.1", 8080), make_app_handler(app_state))
+    upstream_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 8081), UpstreamSecretHandler)
+    proxy_srv = http.server.ThreadingHTTPServer(("172.16.0.1", 3128), make_proxy_handler(proxy_state))
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=upstream_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+    sqsh_shared = os.path.join(RUN_DIR, "sqsh_shared")
+    sb_a = os.path.join(RUN_DIR, "sb_a_blender")
+    sb_b = os.path.join(RUN_DIR, "sb_b_blender")
+    min_chroot = os.path.join(RUN_DIR, "min_chroot")
 
     results = {"host": host_info, "isolation": "Firecracker MicroVM (KVM) + Read-Only Base Image + Virtio User Disk + cgroups v2"}
     try:
@@ -291,10 +495,10 @@ def main():
         create_ext4(disk1, 256)
         sock1 = os.path.join(RUN_DIR, "fc1.sock")
         fc1, log1 = start_microvm(sock1, disk1, max_vcpus, os.path.join(ART_DIR, "vm1.log"))
+        cgroup_ok = setup_cgroup(cg_dir, fc1.pid, max_vcpus * 100000)
         wait_for_guest(timeout_s=45)
         sandbox1_create_ms = round((time.monotonic() - t_s1) * 1000.0, 2)
         disk1_actual_mb = round(int(run_cmd(["du", "-s", "--block-size=1M", disk1]).stdout.split()[0]), 2)
-        cgroup_ok = setup_cgroup(cg_dir, fc1.pid, 100000)
 
         results["step1_base_and_sandbox1"] = {
             "base_image_actual_mb": base_actual_mb,
@@ -318,7 +522,6 @@ def main():
         set_cgroup_quota(cg_dir, max_vcpus * 100000)
         b_burst = guest_call("POST", "/step3_blender?mode=burst")
 
-        # Reduce back to 0.25 core
         set_cgroup_quota(cg_dir, 25000)
         speedup = round(b_1core["render_ms"] / b_burst["render_ms"], 2) if b_burst["render_ms"] > 0 else None
         results["step3_blender_burst"] = {
@@ -372,12 +575,12 @@ def main():
         log1.close()
         if os.path.exists(sock1):
             os.unlink(sock1)
+        vm1_billing = read_cgroup_billing(cg_dir)
 
         mnt1 = os.path.join(RUN_DIR, "mnt1")
         os.makedirs(mnt1, exist_ok=True)
         run_cmd(["mount", "-o", "loop", disk1, mnt1])
-        # Copy phase-1 visual artifacts for workflow upload
-        for fn in ("step1_active.png", "render_1core.png", "render_burst.png"):
+        for fn in ("step1_active.png", "render_1core.png", "render_burst.png", "cena.blend"):
             src = os.path.join(mnt1, fn)
             if os.path.exists(src):
                 shutil.copy2(src, os.path.join(ART_DIR, fn))
@@ -465,18 +668,20 @@ def main():
         log3.close()
 
         assert not step7_res["pre_exists"], "Blender should NOT exist before hot-mount!"
-        assert step7_res["chrome_unchanged"], "Chromium PIDs changed during hot-mount!"
+        assert step7_res["chrome_unchanged"], "Chromium main PID changed during hot-mount!"
         assert step7_res["blender_copied_bytes"] == 0, "Expected 0 bytes of Blender copied!"
 
-        # Bonus: Verify Linux Page Cache RAM sharing between 2 sandboxes mounting the same SquashFS
+        # Bonus: Verify Linux Page Cache RAM sharing between 2 sandboxes via shared loop + bind ro
         print("==> [Step 7 Bonus] Verifying Page Cache RAM sharing (Shared_Clean) across 2 sandboxes...")
-        sb_a = os.path.join(RUN_DIR, "sb_a_blender")
-        sb_b = os.path.join(RUN_DIR, "sb_b_blender")
+        os.makedirs(sqsh_shared, exist_ok=True)
         os.makedirs(sb_a, exist_ok=True)
         os.makedirs(sb_b, exist_ok=True)
         sqsh_path = os.path.join(ART_DIR, "blender.sqsh")
-        run_cmd(["mount", "-t", "squashfs", "-o", "loop,ro", sqsh_path, sb_a])
-        run_cmd(["mount", "-t", "squashfs", "-o", "loop,ro", sqsh_path, sb_b])
+        run_cmd(["mount", "-t", "squashfs", "-o", "loop,ro", sqsh_path, sqsh_shared])
+        run_cmd(["mount", "--bind", sqsh_shared, sb_a])
+        run_cmd(["mount", "-o", "remount,ro,bind", sb_a])
+        run_cmd(["mount", "--bind", sqsh_shared, sb_b])
+        run_cmd(["mount", "-o", "remount,ro,bind", sb_b])
         p_a = subprocess.Popen(
             ["unshare", "-m", os.path.join(sb_a, "blender"), "--background", "--python-expr", "import time; time.sleep(4)"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -485,17 +690,7 @@ def main():
             ["unshare", "-m", os.path.join(sb_b, "blender"), "--background", "--python-expr", "import time; time.sleep(4)"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        time.sleep(1.5)
-
-        def parse_smaps_rollup(pid):
-            vals = {}
-            with open(f"/proc/{pid}/smaps_rollup", "r") as f:
-                for line in f:
-                    for key in ("Shared_Clean:", "Private_Dirty:", "Rss:", "Pss:"):
-                        if line.startswith(key):
-                            vals[key[:-1]] = int(line.split()[1])  # kB
-            return vals
-
+        time.sleep(1.8)
         smaps_a = parse_smaps_rollup(p_a.pid)
         smaps_b = parse_smaps_rollup(p_b.pid)
         p_a.wait(timeout=10)
@@ -506,6 +701,7 @@ def main():
         results["step7_hotmount"] = {
             "blender_raw_mb": round(bmeta["raw_bytes"] / 1024 / 1024, 2),
             "blender_sqsh_mb": round(bmeta["sqsh_bytes"] / 1024 / 1024, 2),
+            "bundled_so_count": bmeta.get("bundled_so_count", 0),
             "host_patch_drive_ms": app_state.host_hotmount_patch_ms,
             **step7_res,
             "bonus_ram_sharing": {
@@ -515,6 +711,140 @@ def main():
         }
         print("   ", results["step7_hotmount"])
 
+        # ---------------- ETAPA 8: HARDENING DE PRODUÇÃO ----------------
+        # 8.1 Self-contained chroot validation
+        print("==> [Step 8.1] Validating self-contained blender.sqsh inside bare debian:bookworm-slim chroot...")
+        os.makedirs(min_chroot, exist_ok=True)
+        run_cmd(["tar", "-xf", os.path.join(ART_DIR, "minimal-chroot.tar"), "-C", min_chroot])
+        pre_libgl = run_cmd(["find", min_chroot, "-name", "libGL.so*"], check=False).stdout.strip()
+        pre_libx11 = run_cmd(["find", min_chroot, "-name", "libX11.so*"], check=False).stdout.strip()
+        assert not pre_libgl and not pre_libx11, f"Minimal chroot unexpectedly had GL/X11: {pre_libgl} {pre_libx11}"
+
+        chroot_blender_mnt = os.path.join(min_chroot, "opt/apps/blender")
+        os.makedirs(chroot_blender_mnt, exist_ok=True)
+        os.makedirs(os.path.join(min_chroot, "proc"), exist_ok=True)
+        os.makedirs(os.path.join(min_chroot, "dev"), exist_ok=True)
+        run_cmd(["mount", "--bind", sqsh_shared, chroot_blender_mnt])
+        run_cmd(["mount", "-o", "remount,ro,bind", chroot_blender_mnt])
+        run_cmd(["mount", "-t", "proc", "proc", os.path.join(min_chroot, "proc")])
+        run_cmd(["mknod", "-m", "0666", os.path.join(min_chroot, "dev/null"), "c", "1", "3"], check=False)
+        run_cmd(["mknod", "-m", "0666", os.path.join(min_chroot, "dev/zero"), "c", "1", "5"], check=False)
+        run_cmd(["mknod", "-m", "0666", os.path.join(min_chroot, "dev/urandom"), "c", "1", "9"], check=False)
+
+        chroot_ver = run_cmd(["chroot", min_chroot, "/opt/apps/blender/blender", "--background", "--version"])
+        ldd_out = run_cmd([
+            "chroot", min_chroot, "/bin/sh", "-c",
+            "LD_LIBRARY_PATH=/opt/apps/blender/lib ldd /opt/apps/blender/blender.bin",
+        ]).stdout
+        missing_so = [ln for ln in ldd_out.splitlines() if "not found" in ln]
+        run_cmd(["umount", os.path.join(min_chroot, "proc")], check=False)
+        run_cmd(["umount", chroot_blender_mnt], check=False)
+        run_cmd(["umount", sqsh_shared], check=False)
+        assert len(missing_so) == 0, f"Missing shared libs in bare chroot: {missing_so}"
+        step8_1 = {
+            "pre_has_libgl": bool(pre_libgl),
+            "pre_has_libx11": bool(pre_libx11),
+            "bundled_so_count": bmeta.get("bundled_so_count", 0),
+            "ldd_not_found_count": len(missing_so),
+            "chroot_blender_version": chroot_ver.stdout.strip().splitlines()[0] if chroot_ver.stdout else "",
+        }
+        print("   ", step8_1)
+
+        # 8.2 Manifest Wake-up Migration (VM3 disk2 -> Cold Hibernate -> VM4 auto-premount)
+        print("==> [Step 8.2] Manifest mounted_apps Cold Hibernate -> Wake-up on VM4...")
+        mnt3 = os.path.join(RUN_DIR, "mnt3")
+        os.makedirs(mnt3, exist_ok=True)
+        run_cmd(["mount", "-o", "loop", disk2, mnt3])
+        manifest_archive = os.path.join(FAKE_R2_DIR, "sandbox_hotmount.tar.zst")
+        run_cmd(["tar", "--zstd", "-cf", manifest_archive, "-C", mnt3, "."])
+        run_cmd(["umount", mnt3])
+
+        tw_m0 = time.monotonic()
+        disk4 = os.path.join(RUN_DIR, "user-disk-4.ext4")
+        create_ext4(disk4, 256)
+        mnt4 = os.path.join(RUN_DIR, "mnt4")
+        os.makedirs(mnt4, exist_ok=True)
+        run_cmd(["mount", "-o", "loop", disk4, mnt4])
+        run_cmd(["tar", "--zstd", "-xf", manifest_archive, "-C", mnt4])
+        host_manifest = json.load(open(os.path.join(mnt4, ".sandbox_manifest.json")))
+        run_cmd(["umount", mnt4])
+
+        app_drive_for_vm4 = sqsh_path if "blender" in host_manifest.get("mounted_apps", []) else None
+        sock4 = os.path.join(RUN_DIR, "fc4.sock")
+        fc4, log4 = start_microvm(
+            sock4,
+            disk4,
+            max_vcpus,
+            os.path.join(ART_DIR, "vm4.log"),
+            rootfs_path=os.path.join(ART_DIR, "base-no-blender.ext4"),
+            app_drive_path=app_drive_for_vm4,
+        )
+        setup_cgroup(cg_vm4, fc4.pid, max_vcpus * 100000)
+        wait_for_guest(timeout_s=45)
+        wakeup_manifest_remount_ms = round((time.monotonic() - tw_m0) * 1000.0, 2)
+        step8_2_verify = guest_call("POST", "/step8_manifest_verify")
+        assert step8_2_verify["already_mounted"]
+        assert step8_2_verify["boot_premount"]
+        assert step8_2_verify["hotmount_rpc_skipped"]
+        step8_2 = {
+            "wakeup_manifest_remount_ms": wakeup_manifest_remount_ms,
+            **step8_2_verify,
+        }
+        print("   ", step8_2)
+
+        # 8.3 Chromium /dev/shm 512MB stress (5 concurrent heavy tabs)
+        print("==> [Step 8.3] Testing Chromium /dev/shm 512MB stability (5 heavy tabs)...")
+        step8_3 = guest_call("POST", "/step8_chromium_shm")
+        assert step8_3["shm_total_mb"] >= 512
+        assert step8_3["crashes"] == 0
+        assert step8_3["tabs_ok"] == 5
+        print("   ", step8_3)
+
+        # 8.4 Proxy Injector + SSRF Blocking + External Billing
+        print("==> [Step 8.4] Testing Credential-Injecting Proxy, SSRF block, and External Billing...")
+        step8_4_guest = guest_call("POST", "/step8_proxy_ssrf")
+        assert step8_4_guest["auth_status"] == 200
+        assert step8_4_guest["auth_verified"] == "REAL_KEY_ACCEPTED"
+        assert not step8_4_guest["secret_leaked"]
+        assert step8_4_guest["ssrf_imds_code"] == 403
+        assert step8_4_guest["ssrf_loopback_code"] == 403
+        assert step8_4_guest["direct_bypass_blocked"]
+
+        fc4.terminate()
+        fc4.wait(timeout=10)
+        log4.close()
+        vm4_billing = read_cgroup_billing(cg_vm4)
+
+        run_cmd(["mount", "-o", "loop", disk4, mnt4])
+        s8_src = os.path.join(mnt4, "step8_heavy_tab.png")
+        if os.path.exists(s8_src):
+            shutil.copy2(s8_src, os.path.join(ART_DIR, "step8_heavy_tab.png"))
+        run_cmd(["umount", mnt4])
+
+        with proxy_state.lock:
+            audit_copy = list(proxy_state.audit_log)
+            req_bytes = proxy_state.total_req_bytes
+            resp_bytes = proxy_state.total_resp_bytes
+
+        step8_4 = {
+            **step8_4_guest,
+            "proxy_total_req_bytes": req_bytes,
+            "proxy_total_resp_bytes": resp_bytes,
+            "proxy_audit_events": audit_copy,
+            "external_billing": {
+                "sandbox1_vm1": vm1_billing,
+                "sandbox4_vm4": vm4_billing,
+            },
+        }
+        print("   ", step8_4)
+
+        results["step8_hardening"] = {
+            "step8_1_self_contained_chroot": step8_1,
+            "step8_2_manifest_wakeup": step8_2,
+            "step8_3_chromium_shm": step8_3,
+            "step8_4_proxy_ssrf_billing": step8_4,
+        }
+
         with open(os.path.join(ART_DIR, "results.json"), "w") as f:
             json.dump(results, f, indent=2)
 
@@ -523,9 +853,9 @@ def main():
 ### 1. Máquina & Camada de Isolamento
 - **Kernel / OS:** `{host_info['uname']}`
 - **vCPUs:** `{max_vcpus}` | **KVM:** `{host_info['kvm']}`
-- **Isolamento usado:** `{results['isolation']}`
+- **Isolamento usado (Etapas 1–8):** `{results['isolation']}`
 
-### 2. Métricas Reais Medidas
+### 2. Métricas Reais Medidas (Etapas 1–6)
 
 | Etapa | Métrica | Valor Medido |
 | :--- | :--- | :--- |
@@ -546,20 +876,43 @@ def main():
 
 | Métrica | Valor Medido |
 | :--- | :--- |
-| **Pacote Blender (`blender.sqsh`)** | `{results['step7_hotmount']['blender_raw_mb']} MB` bruto → `{results['step7_hotmount']['blender_sqsh_mb']} MB` SquashFS (`zstd`) |
+| **Pacote Blender (`blender.sqsh`)** | `{results['step7_hotmount']['blender_raw_mb']} MB` bruto → `{results['step7_hotmount']['blender_sqsh_mb']} MB` SquashFS (`zstd`, `{bmeta.get('bundled_so_count', 0)}` libs `.so` embutidas) |
 | **Stub transparente** | `/usr/local/bin/blender` (`{step7_res['stub_bytes']} bytes`, pré-existente=`{step7_res['pre_exists']}`) |
-| **Tempo de Hot-Mount** | `{step7_res['hotmount_ms']} ms` (`PATCH /drives/app_blender` no host: `{app_state.host_hotmount_patch_ms} ms`) |
+| **Tempo de Hot-Mount** | `{step7_res['hotmount_ms']} ms` (`PATCH /drives/app_blender` no host: `{app_state.host_hotmount_patch_ms} ms`, `{step7_res['findmnt']}`) |
 | **Bytes de binário copiados p/ `/mnt/user`** | `{step7_res['blender_copied_bytes']} bytes` (apenas `{step7_res['render_output_bytes']} bytes` do PNG renderizado) |
-| **PIDs do Chromium (antes vs. depois)** | Intactos (`unchanged={step7_res['chrome_unchanged']}`, PIDs: `{step7_res['chrome_pids_before']}`) |
+| **PID principal do Chromium (antes vs. depois)** | Intacto (`unchanged={step7_res['chrome_unchanged']}`, main PID `{step7_res['chrome_main_pid_before']}`) |
 | **Hot-Mount + Render vs. `apt-get install`** | `{step7_res['hotmount_plus_render_ms']} ms` (vs. ~15–30s de `apt-get install blender` + download) |
-| **Bônus RAM compartilhada (2 sandboxes, `smaps_rollup`)** | Sandbox A: `Shared_Clean={smaps_a.get('Shared_Clean')} kB`, `Private_Dirty={smaps_a.get('Private_Dirty')} kB` | Sandbox B: `Shared_Clean={smaps_b.get('Shared_Clean')} kB`, `Private_Dirty={smaps_b.get('Private_Dirty')} kB` |
+| **Bônus RAM compartilhada (2 sandboxes, `smaps_rollup`)** | Sandbox A: `Shared_Clean={smaps_a.get('Shared_Clean')} kB`, `Private_Dirty={smaps_a.get('Private_Dirty')} kB` • Sandbox B: `Shared_Clean={smaps_b.get('Shared_Clean')} kB`, `Private_Dirty={smaps_b.get('Private_Dirty')} kB` |
+
+### Etapa 8 — Hardening de Produção
+
+| Subetapa | Métrica | Valor Medido |
+| :--- | :--- | :--- |
+| **8.1 Camada Autocontida** | Libs `.so` em `/opt/apps/blender/lib` • `libGL`/`libX11` no chroot pré-mount | `{step8_1['bundled_so_count']}` libs • `pre_libgl={step8_1['pre_has_libgl']}`, `pre_libx11={step8_1['pre_has_libx11']}` |
+| **8.1 Verificação `chroot` mínimo** | `ldd` faltantes no `debian:bookworm-slim` puro • `blender --version` | `{step8_1['ldd_not_found_count']}` faltantes • `{step8_1['chroot_blender_version']}` |
+| **8.2 Manifesto `mounted_apps`** | Wake-up + remonte automático no boot da VM4 (`boot_premount={step8_2['boot_premount']}`) | `{step8_2['wakeup_manifest_remount_ms']} ms` (`hotmount_rpc_skipped={step8_2['hotmount_rpc_skipped']}`) |
+| **8.2 Blender de primeira pós-wake** | `blender --version` após boot VM4 (`findmnt={step8_2['findmnt']}`) | `{step8_2['blender_version']}` em `{step8_2['blender_version_ms']} ms` |
+| **8.3 Chromium `/dev/shm` >= 512 MB** | `/dev/shm` total / usado com 5 abas pesadas (1920x1080 canvas + 32 MB/aba) | `{step8_3['shm_total_mb']} MB` / `{step8_3['shm_used_mb']} MB` • `crashes={step8_3['crashes']}` (`tabs_ok={step8_3['tabs_ok']}`, RSS `{step8_3['chromium_total_rss_mb']} MB`) |
+| **8.4 Proxy Injetor de Credenciais** | `DUMMY_API_TOKEN` → chave real em voo (`api.authorized.local`) | HTTP `{step8_4['auth_status']}` (`{step8_4['auth_verified']}`, `secret_leaked={step8_4['secret_leaked']}`) |
+| **8.4 Bloqueio SSRF + Bypass** | IMDS (`169.254.169.254`) / Loopback (`127.0.0.1:9999`) / Direct bypass | `{step8_4['ssrf_imds_code']}` / `{step8_4['ssrf_loopback_code']}` / `direct_blocked={step8_4['direct_bypass_blocked']}` |
+| **8.4 Metering / Billing Externo** | Tráfego no proxy • `cgroup v2` VM1 & VM4 (`usage_usec`, `memory.peak`) | `{req_bytes} B` req / `{resp_bytes} B` resp • VM1: `{vm1_billing.get('usage_usec')} µs`, `{vm1_billing.get('memory_peak_mb')} MB` • VM4: `{vm4_billing.get('usage_usec')} µs`, `{vm4_billing.get('memory_peak_mb')} MB` |
 """
         with open(os.path.join(ART_DIR, "report.md"), "w") as f:
             f.write(report_md)
-        print("\n==> ALL POC ASSERTIONS PASSED!")
+        print("\n==> ALL STEPS 1-8 ASSERTIONS PASSED!")
 
     finally:
+        for p in (
+            os.path.join(min_chroot, "proc"),
+            os.path.join(min_chroot, "opt/apps/blender"),
+            sb_a,
+            sb_b,
+            sqsh_shared,
+        ):
+            run_cmd(["umount", p], check=False)
         server.shutdown()
+        upstream_srv.shutdown()
+        proxy_srv.shutdown()
         cleanup_tap()
 
 
