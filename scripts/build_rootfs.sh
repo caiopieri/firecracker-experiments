@@ -60,6 +60,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     procps \
     util-linux \
+    libatomic1 \
     && pip install --no-cache-dir --break-system-packages playwright \
     && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /mnt/user /opt /tmp /run /dev/shm \
