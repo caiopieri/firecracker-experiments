@@ -7,6 +7,12 @@ import socket
 import subprocess
 import time
 import urllib.request
+import glob
+
+def _pgbin():
+    c=sorted(glob.glob('/usr/lib/postgresql/*/bin/initdb'))
+    return os.path.dirname(c[-1]) if c else '/usr/lib/postgresql/15/bin'
+PGBIN=_pgbin()
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ART_DIR = os.path.join(ROOT_DIR, "artifacts")
@@ -434,9 +440,10 @@ def main():
     c_pgdata = os.path.join(RUN_DIR, "central_pgdata")
     os.makedirs(c_pgdata, exist_ok=True)
     run_cmd(["chown", "-R", "postgres:postgres", c_pgdata])
-    run_cmd(["su", "-s", "/bin/sh", "postgres", "-c", f"/usr/lib/postgresql/15/bin/initdb -D {c_pgdata} --auth=trust >/dev/null"])
+    os.chmod(RUN_DIR, 0o777)
+    run_cmd(["su", "-s", "/bin/sh", "postgres", "-c", f"{PGBIN}/initdb -D {c_pgdata} --auth=trust >/dev/null"])
     c_pglog = os.path.join(RUN_DIR, "central_pg.log")
-    run_cmd(["su", "-s", "/bin/sh", "postgres", "-c", f"/usr/lib/postgresql/15/bin/pg_ctl -D {c_pgdata} -l {c_pglog} -o '-h 127.0.0.1 -p 15433 -k {RUN_DIR}' -w start"])
+    run_cmd(["su", "-s", "/bin/sh", "postgres", "-c", f"{PGBIN}/pg_ctl -D {c_pgdata} -l {c_pglog} -o '-h 127.0.0.1 -p 15433 -k {RUN_DIR}' -w start"])
     try:
         run_cmd(["psql", "-h", "127.0.0.1", "-p", "15433", "-U", "postgres", "-c", "CREATE TABLE accounts(tenant_id TEXT PRIMARY KEY, balance_cents INT); INSERT INTO accounts VALUES ('t1', 100000);"])
 
@@ -456,7 +463,7 @@ def main():
         bal = run_cmd(["psql", "-h", "127.0.0.1", "-p", "15433", "-U", "postgres", "-tAc", "SELECT balance_cents FROM accounts WHERE tenant_id='t1';"]).stdout.strip()
         assert int(bal) == 100000 - 60, f"Expected 99940, got {bal}"
     finally:
-        run_cmd(["su", "-s", "/bin/sh", "postgres", "-c", f"/usr/lib/postgresql/15/bin/pg_ctl -D {c_pgdata} -m immediate stop"], check=False)
+        run_cmd(["su", "-s", "/bin/sh", "postgres", "-c", f"{PGBIN}/pg_ctl -D {c_pgdata} -m immediate stop"], check=False)
 
     results["step14d_databases"] = {
         "postgres_sqsh_mb": round(meta["postgres_sqsh_bytes"] / 1024.0 / 1024.0, 2),
