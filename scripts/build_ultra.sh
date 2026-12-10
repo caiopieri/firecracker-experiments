@@ -279,6 +279,7 @@ os.makedirs(GLIBC, exist_ok=True)
 
 shutil.copytree("/usr/share/postgresql/15", SHARE, dirs_exist_ok=True)
 shutil.copytree("/usr/lib/postgresql/15/lib", PG_LIB, dirs_exist_ok=True)
+shutil.copytree("/usr/lib/postgresql/15/lib", LIB, dirs_exist_ok=True)
 if os.path.exists("/usr/share/zoneinfo"):
     shutil.copytree("/usr/share/zoneinfo", os.path.join(PKG, "zoneinfo"), dirs_exist_ok=True)
 else:
