@@ -251,6 +251,12 @@ fn mount_postgres() -> io::Result<()> {
     if Path::new("/opt/apps/postgres/bin/sh").exists() && Path::new("/bin/sh").exists() {
         let _ = do_mount("/opt/apps/postgres/bin/sh", "/bin/sh", "none", libc::MS_BIND, None);
     }
+    if Path::new("/opt/apps/postgres/share").exists() {
+        let _ = do_mount("/opt/apps/postgres/share", "/usr/share/postgresql/15", "none", libc::MS_BIND, None);
+    }
+    if Path::new("/opt/apps/postgres/zoneinfo").exists() {
+        let _ = do_mount("/opt/apps/postgres/zoneinfo", "/usr/share/zoneinfo", "none", libc::MS_BIND, None);
+    }
     Ok(())
 }
 
