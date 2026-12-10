@@ -257,6 +257,9 @@ fn mount_postgres() -> io::Result<()> {
     if Path::new("/opt/apps/postgres/zoneinfo").exists() {
         let _ = do_mount("/opt/apps/postgres/zoneinfo", "/usr/share/zoneinfo", "none", libc::MS_BIND, None);
     }
+    if Path::new("/opt/apps/postgres/pglib").exists() {
+        let _ = do_mount("/opt/apps/postgres/pglib", "/usr/lib/postgresql/15/lib", "none", libc::MS_BIND, None);
+    }
     Ok(())
 }
 
