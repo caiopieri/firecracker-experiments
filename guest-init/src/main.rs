@@ -624,7 +624,7 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                     let ctl_out = Command::new("/opt/apps/postgres/bin/pg_ctl")
                         .args([
                             "-D", pgdata, "-l", "/tmp/pg.log",
-                            "-o", "-h 127.0.0.1 -p 5432 -k /var/run/postgresql -c shared_buffers=16MB -c max_connections=20",
+                            "-o", "-h 127.0.0.1 -p 5432 -k /tmp -c shared_buffers=16MB -c max_connections=20",
                             "-w", "start",
                         ])
                         .env("PGSHAREDIR", "/opt/apps/postgres/share")
