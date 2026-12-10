@@ -42,6 +42,7 @@ GUEST_INIT_BYTES="$(du -sb "${GUEST_INIT_BIN}" | awk '{print $1}')"
 
 ULTRA_DIR="$(mktemp -d)"
 mkdir -p "${ULTRA_DIR}"/{sbin,proc,sys,dev,dev/pts,dev/shm,tmp,run,var/run/postgresql,etc,mnt/user,opt/apps/blender,opt/apps/chromium_ro,opt/apps/chromium_env,opt/apps/obscura,opt/apps/sculta,opt/apps/postgres}
+chmod -R a+rX "${ULTRA_DIR}"
 chmod 1777 "${ULTRA_DIR}/tmp" "${ULTRA_DIR}/dev/shm" "${ULTRA_DIR}/var/run/postgresql"
 cp "${GUEST_INIT_BIN}" "${ULTRA_DIR}/sbin/init"
 chmod +x "${ULTRA_DIR}/sbin/init"

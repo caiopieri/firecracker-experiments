@@ -579,6 +579,7 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                 let _ = fs::create_dir_all(pgdata);
                 let _ = fs::create_dir_all("/var/run/postgresql");
                 unsafe {
+                    libc::chmod(cstr("/mnt/user").as_ptr(), 0o755);
                     libc::chown(cstr(pgdata).as_ptr(), 101, 101);
                     libc::chown(cstr("/var/run/postgresql").as_ptr(), 101, 101);
                 }
