@@ -1138,26 +1138,46 @@ async fn fc_api_unix(sock_path: &str, method: &str, path: &str, body: Option<&se
         )
     };
     stream.write_all(req.as_bytes()).await?;
-    let mut resp = Vec::with_capacity(512);
-    stream.read_to_end(&mut resp).await?;
-    let resp_str = String::from_utf8_lossy(&resp);
-    let (hdr, rbody) = resp_str.split_once("\r\n\r\n").unwrap_or((resp_str.as_ref(), ""));
-    let status: u16 = hdr
+    let mut carry = Vec::new();
+    let (mut buf, hdr_end) = read_http_head(&mut stream, &mut carry).await?;
+    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+    let status: u16 = hdr_str
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
+    let mut content_len: usize = 0;
+    for ln in hdr_str.lines().skip(1) {
+        if let Some((k, v)) = ln.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    if status != 204 && content_len > 0 {
+        let total = hdr_end + content_len;
+        if buf.len() < total {
+            let old = buf.len();
+            buf.resize(total, 0);
+            stream.read_exact(&mut buf[old..total]).await?;
+        }
+    }
+    let rbody = if buf.len() > hdr_end {
+        String::from_utf8_lossy(&buf[hdr_end..]).trim().to_string()
+    } else {
+        String::new()
+    };
     if status != 200 && status != 204 {
         return Err(io::Error::new(
             io::ErrorKind::Other,
             format!("FC API {method} {path} -> {status}: {rbody}"),
         ));
     }
-    if rbody.trim().is_empty() {
+    if rbody.is_empty() {
         Ok(serde_json::json!({}))
     } else {
-        Ok(serde_json::from_str(rbody.trim()).unwrap_or_else(|_| serde_json::json!({})))
+        Ok(serde_json::from_str(&rbody).unwrap_or_else(|_| serde_json::json!({})))
     }
 }
 
@@ -1415,7 +1435,7 @@ async fn run_rust_orch(art_dir: &str) -> io::Result<()> {
     let avg_res = ((resume_lats.iter().sum::<f64>() / resume_lats.len() as f64) * 100.0).round() / 100.0;
 
     // 13D: Speculative Wake-up 100% Rust (snapshot -> ready while 150ms LLM streams)
-    let mut spec_run = |tag: &str| {
+    let spec_run = |tag: &str| {
         let fc_b = fc_bin.clone();
         let sf = snap_file.clone();
         let mf = mem_file.clone();
@@ -1424,7 +1444,7 @@ async fn run_rust_orch(art_dir: &str) -> io::Result<()> {
         async move {
             let _ = fs::remove_file(&a_s);
             let _ = fs::remove_file(&v_s);
-            let mut ch = tokio::process::Command::new(&fc_b)
+            let ch = tokio::process::Command::new(&fc_b)
                 .args(["--api-sock", &a_s])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -1493,6 +1513,72 @@ async fn run_rust_orch(art_dir: &str) -> io::Result<()> {
     Ok(())
 }
 
+// ---------------- 8. WAKE-ON-REQUEST / WAKE-ON-QUERY VSOCK GATEWAY (ETAPA 14) ----------------
+async fn run_vsock_gateway(
+    listen_addr: &str,
+    vsock_uds: String,
+    vsock_port: u32,
+    api_sock: String,
+    fc_pid: u32,
+    stats_path: String,
+    auto_pause: bool,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(listen_addr).await?;
+    let gate_lock = Arc::new(Mutex::new(()));
+    let reqs_served = Arc::new(AtomicU64::new(0));
+    let active_ns_total = Arc::new(AtomicU64::new(0));
+    let ticks_total = Arc::new(AtomicU64::new(0));
+
+    loop {
+        let (mut tcp, _) = listener.accept().await?;
+        let vs_u = vsock_uds.clone();
+        let api_s = api_sock.clone();
+        let st_p = stats_path.clone();
+        let lk = Arc::clone(&gate_lock);
+        let rc = Arc::clone(&reqs_served);
+        let ans = Arc::clone(&active_ns_total);
+        let tt = Arc::clone(&ticks_total);
+
+        tokio::spawn(async move {
+            let _guard = lk.lock().await;
+            let t0 = Instant::now();
+            let tk0 = read_proc_ticks_sync(fc_pid);
+            if auto_pause {
+                let _ = fc_api_unix(&api_s, "PATCH", "/vm", Some(&serde_json::json!({"state": "Resumed"}))).await;
+            }
+            if let Ok(mut vs) = tokio::net::UnixStream::connect(&vs_u).await {
+                let _ = vs.write_all(format!("CONNECT {vsock_port}\n").as_bytes()).await;
+                let mut ack = Vec::with_capacity(64);
+                let mut b = [0u8; 1];
+                while vs.read(&mut b).await.unwrap_or(0) > 0 {
+                    ack.push(b[0]);
+                    if b[0] == b'\n' || ack.len() > 128 {
+                        break;
+                    }
+                }
+                if ack.starts_with(b"OK ") {
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut vs).await;
+                }
+            }
+            if auto_pause {
+                let _ = fc_api_unix(&api_s, "PATCH", "/vm", Some(&serde_json::json!({"state": "Paused"}))).await;
+            }
+            let dt_ns = t0.elapsed().as_nanos() as u64;
+            let dtk = read_proc_ticks_sync(fc_pid).saturating_sub(tk0);
+            let n = rc.fetch_add(1, Ordering::Relaxed) + 1;
+            let tot_ns = ans.fetch_add(dt_ns, Ordering::Relaxed) + dt_ns;
+            let tot_tk = tt.fetch_add(dtk, Ordering::Relaxed) + dtk;
+            let js = serde_json::json!({
+                "requests_served": n,
+                "last_active_ms": ((dt_ns as f64 / 1_000_000.0) * 100.0).round() / 100.0,
+                "total_active_ms": ((tot_ns as f64 / 1_000_000.0) * 100.0).round() / 100.0,
+                "total_vcpu_ticks": tot_tk,
+            });
+            let _ = fs::write(&st_p, js.to_string());
+        });
+    }
+}
+
 fn arg_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
@@ -1548,8 +1634,18 @@ async fn main() -> io::Result<()> {
             let art = arg_val(&args, "--art-dir").unwrap_or_else(|| "artifacts".into());
             run_rust_orch(&art).await
         }
+        "vsock-gateway" => {
+            let listen = arg_val(&args, "--listen").expect("--listen required");
+            let vsock_uds = arg_val(&args, "--vsock-uds").expect("--vsock-uds required");
+            let port: u32 = arg_val(&args, "--port").and_then(|s| s.parse().ok()).expect("--port required");
+            let api_sock = arg_val(&args, "--api-sock").expect("--api-sock required");
+            let fc_pid: u32 = arg_val(&args, "--fc-pid").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let stats = arg_val(&args, "--stats").unwrap_or_else(|| "/tmp/gw_stats.json".into());
+            let auto_pause = args.iter().any(|a| a == "--auto-pause");
+            run_vsock_gateway(&listen, vsock_uds, port, api_sock, fc_pid, stats, auto_pause).await
+        }
         _ => {
-            eprintln!("Usage: host-orch <upstream|proxy|bench-proxy|delta-sync|delta-restore|uffd-handler|compact-dom|rust-orch>");
+            eprintln!("Usage: host-orch <upstream|proxy|bench-proxy|delta-sync|delta-restore|uffd-handler|compact-dom|rust-orch|vsock-gateway>");
             std::process::exit(1);
         }
     }

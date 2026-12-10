@@ -143,7 +143,7 @@ fn vsock_connect(cid: u32, port: u32) -> io::Result<fs::File> {
 fn read_manifest_apps() -> Vec<String> {
     let mut apps = Vec::new();
     if let Ok(raw) = fs::read_to_string("/mnt/user/.sandbox_manifest.json") {
-        for app in ["blender", "chromium", "obscura", "sculta"] {
+        for app in ["blender", "chromium", "obscura", "sculta", "postgres"] {
             if raw.contains(&format!("\"{app}\"")) {
                 apps.push(app.to_string());
             }
@@ -232,6 +232,60 @@ fn mount_sculta() -> io::Result<()> {
         do_mount(dev, "/opt/apps/sculta", "squashfs", libc::MS_RDONLY, None)?;
     }
     Ok(())
+}
+
+fn mount_postgres() -> io::Result<()> {
+    if !Path::new("/opt/apps/postgres/bin/postgres").exists() {
+        let dev = if Path::new("/dev/vdc").exists() {
+            "/dev/vdc"
+        } else if Path::new("/dev/vdd").exists() {
+            "/dev/vdd"
+        } else {
+            "/dev/vde"
+        };
+        do_mount(dev, "/opt/apps/postgres", "squashfs", libc::MS_RDONLY, None)?;
+    }
+    Ok(())
+}
+
+fn start_vsock_to_tcp_forwarder(vsock_port: u32, tcp_addr: &'static str) {
+    thread::spawn(move || {
+        let lfd = match vsock_listen(vsock_port) {
+            Ok(fd) => fd,
+            Err(_) => return,
+        };
+        loop {
+            let cfd = unsafe { libc::accept(lfd, std::ptr::null_mut(), std::ptr::null_mut()) };
+            if cfd < 0 {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            thread::spawn(move || {
+                let vs_r = unsafe { fs::File::from_raw_fd(cfd) };
+                let vs_dup = unsafe { libc::dup(cfd) };
+                if vs_dup < 0 {
+                    return;
+                }
+                let mut vs_w = unsafe { fs::File::from_raw_fd(vs_dup) };
+                let mut tcp_r = match TcpStream::connect(tcp_addr) {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
+                let mut tcp_w = match tcp_r.try_clone() {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
+                let mut vs_r_mut = vs_r;
+                let t1 = thread::spawn(move || {
+                    let _ = io::copy(&mut vs_r_mut, &mut tcp_w);
+                    let _ = tcp_w.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = io::copy(&mut tcp_r, &mut vs_w);
+                let _ = unsafe { libc::shutdown(vs_w.as_raw_fd(), libc::SHUT_WR) };
+                let _ = t1.join();
+            });
+        }
+    });
 }
 
 fn sum_proc_rss_mb(needle: &str) -> f64 {
@@ -411,6 +465,7 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                         "chromium" => mount_chromium(),
                         "obscura" => mount_obscura(),
                         "sculta" => mount_sculta(),
+                        "postgres" => mount_postgres(),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown app")),
                     };
                     if let Err(e) = res {
@@ -495,6 +550,113 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                     }
                     Err(e) => format!("{{\"rc\":-1,\"error\":\"{}\"}}\n", json_escape(&e.to_string())),
                 }
+            }
+            "BACKEND_START" => {
+                thread::spawn(|| {
+                    if let Ok(listener) = TcpListener::bind("127.0.0.1:8080") {
+                        let mut seq = 0u64;
+                        for mut s in listener.incoming().flatten() {
+                            seq += 1;
+                            let mut buf = [0u8; 1024];
+                            let _ = s.read(&mut buf);
+                            let body = format!("{{\"ok\":true,\"service\":\"user-backend\",\"req_seq\":{seq},\"isolated\":true}}");
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                            let _ = s.shutdown(std::net::Shutdown::Write);
+                        }
+                    }
+                });
+                start_vsock_to_tcp_forwarder(8080, "127.0.0.1:8080");
+                "{\"ok\":true,\"vsock_port\":8080}\n".to_string()
+            }
+            "PG_START" => {
+                let t0 = Instant::now();
+                let _ = mount_postgres();
+                let pgdata = "/mnt/user/pgdata";
+                let _ = fs::create_dir_all(pgdata);
+                let _ = fs::create_dir_all("/var/run/postgresql");
+                unsafe {
+                    libc::chown(cstr(pgdata).as_ptr(), 101, 101);
+                    libc::chown(cstr("/var/run/postgresql").as_ptr(), 101, 101);
+                }
+                let mut err_s = String::new();
+                if !Path::new("/mnt/user/pgdata/PG_VERSION").exists() {
+                    let init_out = Command::new("/opt/apps/postgres/bin/initdb")
+                        .args(["-D", pgdata, "-U", "postgres", "--auth=trust", "--encoding=UTF8", "--no-locale"])
+                        .uid(101)
+                        .gid(101)
+                        .output();
+                    if let Ok(o) = init_out {
+                        if !o.status.success() {
+                            err_s = format!("initdb: {}", String::from_utf8_lossy(&o.stderr));
+                        }
+                    } else if let Err(e) = init_out {
+                        err_s = format!("initdb spawn: {e}");
+                    }
+                }
+                if err_s.is_empty() {
+                    let _ = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/mnt/user/pgdata/pg_hba.conf")
+                        .and_then(|mut f| f.write_all(b"\nhost all all 127.0.0.1/32 trust\n"));
+                    let ctl_out = Command::new("/opt/apps/postgres/bin/pg_ctl")
+                        .args([
+                            "-D", pgdata, "-l", "/tmp/pg.log",
+                            "-o", "-h 127.0.0.1 -p 5432 -k /var/run/postgresql -c shared_buffers=16MB -c max_connections=20",
+                            "-w", "start",
+                        ])
+                        .uid(101)
+                        .gid(101)
+                        .output();
+                    if let Ok(o) = ctl_out {
+                        if !o.status.success() {
+                            let log = fs::read_to_string("/tmp/pg.log").unwrap_or_default();
+                            err_s = format!("pg_ctl: {} | log: {}", String::from_utf8_lossy(&o.stderr), log);
+                        }
+                    } else if let Err(e) = ctl_out {
+                        err_s = format!("pg_ctl spawn: {e}");
+                    }
+                }
+                if err_s.is_empty() {
+                    start_vsock_to_tcp_forwarder(5432, "127.0.0.1:5432");
+                    let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    format!("{{\"ok\":true,\"ms\":{},\"vsock_port\":5432}}\n", ms)
+                } else {
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err_s))
+                }
+            }
+            "SQLITE_BENCH" => {
+                let n: usize = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(100);
+                let _ = mount_postgres();
+                let db_path = "/mnt/user/local_agent.db";
+                let mut sql = String::from("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nCREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v INT);\n");
+                for i in 0..n {
+                    sql.push_str(&format!("INSERT OR REPLACE INTO kv VALUES('k{i}', {i});\n"));
+                }
+                sql.push_str("SELECT count(*), sum(v) FROM kv;\n");
+                let t0 = Instant::now();
+                let mut child = Command::new("/opt/apps/postgres/bin/sqlite3")
+                    .arg(db_path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("sqlite3 spawn");
+                if let Some(mut sin) = child.stdin.take() {
+                    let _ = sin.write_all(sql.as_bytes());
+                }
+                let out = child.wait_with_output().expect("sqlite3 wait");
+                let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                let us_per_op = ((t0.elapsed().as_micros() as f64 / n.max(1) as f64) * 100.0).round() / 100.0;
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                format!(
+                    "{{\"ok\":{},\"ops\":{},\"ms\":{},\"us_per_op\":{},\"out\":\"{}\"}}\n",
+                    out.status.success(), n, ms, us_per_op, json_escape(&stdout)
+                )
             }
             "CHROMIUM_TEST" => {
                 let url = parts.get(1).copied().unwrap_or("http://api.authorized.local/app");

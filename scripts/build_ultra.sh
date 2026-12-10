@@ -10,12 +10,13 @@ RELEASE_URL="https://github.com/firecracker-microvm/firecracker/releases"
 LATEST_TAG="$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' "${RELEASE_URL}/latest")")"
 echo "==> Firecracker tag: ${LATEST_TAG}"
 
-if [[ ! -x "${ART_DIR}/firecracker" ]]; then
+if [[ ! -x "${ART_DIR}/firecracker" || ! -x "${ART_DIR}/jailer" ]]; then
   FC_TGZ="firecracker-${LATEST_TAG}-${ARCH}.tgz"
   curl -fsSL -o "/tmp/${FC_TGZ}" "${RELEASE_URL}/download/${LATEST_TAG}/${FC_TGZ}"
   tar -xzf "/tmp/${FC_TGZ}" -C /tmp
   cp "/tmp/release-${LATEST_TAG}-${ARCH}/firecracker-${LATEST_TAG}-${ARCH}" "${ART_DIR}/firecracker"
-  chmod +x "${ART_DIR}/firecracker"
+  cp "/tmp/release-${LATEST_TAG}-${ARCH}/jailer-${LATEST_TAG}-${ARCH}" "${ART_DIR}/jailer"
+  chmod +x "${ART_DIR}/firecracker" "${ART_DIR}/jailer"
   rm -rf "/tmp/${FC_TGZ}" "/tmp/release-${LATEST_TAG}-${ARCH}"
 fi
 
@@ -40,12 +41,14 @@ ldd "${GUEST_INIT_BIN}" 2>&1 || true
 GUEST_INIT_BYTES="$(du -sb "${GUEST_INIT_BIN}" | awk '{print $1}')"
 
 ULTRA_DIR="$(mktemp -d)"
-mkdir -p "${ULTRA_DIR}"/{sbin,proc,sys,dev,dev/pts,dev/shm,tmp,run,etc,mnt/user,opt/apps/blender,opt/apps/chromium_ro,opt/apps/chromium_env,opt/apps/obscura,opt/apps/sculta}
-chmod 1777 "${ULTRA_DIR}/tmp" "${ULTRA_DIR}/dev/shm"
+mkdir -p "${ULTRA_DIR}"/{sbin,proc,sys,dev,dev/pts,dev/shm,tmp,run,var/run/postgresql,etc,mnt/user,opt/apps/blender,opt/apps/chromium_ro,opt/apps/chromium_env,opt/apps/obscura,opt/apps/sculta,opt/apps/postgres}
+chmod 1777 "${ULTRA_DIR}/tmp" "${ULTRA_DIR}/dev/shm" "${ULTRA_DIR}/var/run/postgresql"
 cp "${GUEST_INIT_BIN}" "${ULTRA_DIR}/sbin/init"
 chmod +x "${ULTRA_DIR}/sbin/init"
 printf "127.0.0.1 localhost\n" > "${ULTRA_DIR}/etc/hosts"
 printf "nameserver 127.0.0.1\n" > "${ULTRA_DIR}/etc/resolv.conf"
+printf "root:x:0:0:root:/root:/bin/sh\npostgres:x:101:101:postgres:/mnt/user:/bin/sh\n" > "${ULTRA_DIR}/etc/passwd"
+printf "root:x:0:\npostgres:x:101:\n" > "${ULTRA_DIR}/etc/group"
 
 rm -f "${ART_DIR}/ultra-base.sqsh"
 mksquashfs "${ULTRA_DIR}" "${ART_DIR}/ultra-base.sqsh" -comp lz4 -noappend >/dev/null
@@ -248,6 +251,122 @@ fi
 SCULTA_RAW_BYTES="$(cat "${ART_DIR}/sculta.sqsh.raw")"
 SCULTA_SQSH_BYTES="$(cat "${ART_DIR}/sculta.sqsh.bytes")"
 
+# ---------------- 4c. SELF-CONTAINED POSTGRES 15 + SQLITE3 SQUASHFS (ON-DEMAND) ----------------
+if [[ ! -f "${ART_DIR}/postgres.sqsh" || ! -f "${ART_DIR}/postgres.sqsh.bytes" ]]; then
+  echo "==> Building self-contained postgres.sqsh (PostgreSQL 15 + sqlite3, verified in alpine:3.20)..."
+  PCTX="$(mktemp -d)"
+  cat > "${PCTX}/Dockerfile" <<'EOF'
+FROM debian:bookworm-slim
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    postgresql-15 postgresql-client-15 sqlite3 python3 \
+    && rm -rf /var/lib/apt/lists/*
+EOF
+  cat > "${PCTX}/collect_pg.py" <<'PYEOF'
+import os, re, shutil, subprocess
+
+PKG = "/opt/pg_pkg"
+BIN = os.path.join(PKG, "bin")
+LIB = os.path.join(PKG, "lib")
+GLIBC = os.path.join(PKG, "glibc")
+SHARE = os.path.join(PKG, "share")
+PG_LIB = os.path.join(PKG, "pglib")
+os.makedirs(BIN, exist_ok=True)
+os.makedirs(LIB, exist_ok=True)
+os.makedirs(GLIBC, exist_ok=True)
+
+shutil.copytree("/usr/share/postgresql/15", SHARE, dirs_exist_ok=True)
+shutil.copytree("/usr/lib/postgresql/15/lib", PG_LIB, dirs_exist_ok=True)
+
+bins = {
+    "postgres": "/usr/lib/postgresql/15/bin/postgres",
+    "initdb": "/usr/lib/postgresql/15/bin/initdb",
+    "pg_ctl": "/usr/lib/postgresql/15/bin/pg_ctl",
+    "psql": "/usr/lib/postgresql/15/bin/psql",
+    "sqlite3": "/usr/bin/sqlite3",
+}
+for name, src in bins.items():
+    shutil.copy2(os.path.realpath(src), os.path.join(BIN, f"{name}.bin"))
+
+GLIBC_PREFIXES = ("libc.so.", "libm.so.", "libdl.so.", "libpthread.so.", "librt.so.", "libresolv.so.", "ld-linux")
+
+def scan(target):
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = f"{LIB}:{env.get('LD_LIBRARY_PATH','')}"
+    out = subprocess.check_output(["ldd", target], env=env, text=True, stderr=subprocess.STDOUT)
+    copied = 0
+    for ln in out.splitlines():
+        m = re.search(r"=>\s+(\S+)\s+\(0x", ln)
+        if not m:
+            continue
+        src = m.group(1)
+        if src.startswith(PKG) or not os.path.exists(src):
+            continue
+        soname = ln.strip().split()[0]
+        if any(soname.startswith(p) for p in GLIBC_PREFIXES) or soname.startswith("linux-vdso"):
+            continue
+        dst = os.path.join(LIB, soname)
+        if not os.path.exists(dst):
+            shutil.copy2(os.path.realpath(src), dst)
+            copied += 1
+    return copied
+
+for _ in range(4):
+    targets = [os.path.join(BIN, f"{n}.bin") for n in bins] + [
+        os.path.join(LIB, f) for f in os.listdir(LIB) if ".so" in f and os.path.isfile(os.path.join(LIB, f))
+    ] + [
+        os.path.join(PG_LIB, f) for f in os.listdir(PG_LIB) if f.endswith(".so")
+    ]
+    if sum(scan(t) for t in targets) == 0:
+        break
+
+for fname in ("ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libresolv.so.2"):
+    for d in ("/lib64", "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"):
+        cand = os.path.join(d, fname)
+        if os.path.exists(cand):
+            shutil.copy2(os.path.realpath(cand), os.path.join(GLIBC, fname))
+            break
+
+for name in bins:
+    w = os.path.join(BIN, name)
+    with open(w, "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            "PKG=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"\n"
+            "export PGSHAREDIR=\"${PKG}/share\"\n"
+            "export PGLIB=\"${PKG}/pglib\"\n"
+            f"exec \"${{PKG}}/glibc/ld-linux-x86-64.so.2\" --library-path \"${{PKG}}/lib:${{PKG}}/glibc\" \"${{PKG}}/bin/{name}.bin\" \"$@\"\n"
+        )
+    os.chmod(w, 0o755)
+PYEOF
+  cat >> "${PCTX}/Dockerfile" <<'EOF'
+COPY collect_pg.py /tmp/collect_pg.py
+RUN python3 /tmp/collect_pg.py && rm -f /tmp/collect_pg.py
+EOF
+  docker build -t fc-ultra-postgres:latest "${PCTX}"
+  rm -rf "${PCTX}"
+  CID_PG="$(docker create fc-ultra-postgres:latest)"
+  PEXT="/tmp/pg_ext"
+  rm -rf "${PEXT}"
+  docker cp "${CID_PG}:/opt/pg_pkg" "${PEXT}"
+  docker rm "${CID_PG}" >/dev/null
+
+  echo "==> Smoke-testing postgres & sqlite3 inside pure musl alpine:3.20..."
+  docker run --rm -v "${PEXT}:/opt/apps/postgres:ro" alpine:3.20 /opt/apps/postgres/bin/postgres --version
+  docker run --rm -v "${PEXT}:/opt/apps/postgres:ro" alpine:3.20 /opt/apps/postgres/bin/sqlite3 --version
+
+  POSTGRES_RAW_BYTES="$(du -sb "${PEXT}" | awk '{print $1}')"
+  rm -f "${ART_DIR}/postgres.sqsh"
+  mksquashfs "${PEXT}" "${ART_DIR}/postgres.sqsh" -comp zstd -noappend >/dev/null
+  POSTGRES_SQSH_BYTES="$(du -sb "${ART_DIR}/postgres.sqsh" | awk '{print $1}')"
+  printf "%s\n" "${POSTGRES_RAW_BYTES}" > "${ART_DIR}/postgres.sqsh.raw"
+  printf "%s\n" "${POSTGRES_SQSH_BYTES}" > "${ART_DIR}/postgres.sqsh.bytes"
+  truncate -s 1024M "${ART_DIR}/postgres.sqsh"
+  rm -rf "${PEXT}"
+fi
+POSTGRES_RAW_BYTES="$(cat "${ART_DIR}/postgres.sqsh.raw")"
+POSTGRES_SQSH_BYTES="$(cat "${ART_DIR}/postgres.sqsh.bytes")"
+
 # ---------------- 5. COMPILE SLIM LINUX 6.1.155 VMLINUX ----------------
 if [[ ! -f "${ART_DIR}/vmlinux-slim" ]]; then
   echo "==> Compiling lean Linux 6.1.155 vmlinux-slim for Firecracker..."
@@ -353,6 +472,8 @@ cat > "${ART_DIR}/ultra_meta.json" <<EOF
   "obscura_sqsh_bytes": ${OBSCURA_SQSH_BYTES},
   "sculta_raw_bytes": ${SCULTA_RAW_BYTES},
   "sculta_sqsh_bytes": ${SCULTA_SQSH_BYTES},
+  "postgres_raw_bytes": ${POSTGRES_RAW_BYTES},
+  "postgres_sqsh_bytes": ${POSTGRES_SQSH_BYTES},
   "vmlinux_ci_bytes": ${VMLINUX_CI_BYTES},
   "vmlinux_slim_bytes": ${VMLINUX_SLIM_BYTES},
   "host_orch_bytes": ${HOST_ORCH_BYTES}

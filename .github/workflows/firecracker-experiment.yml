@@ -79,7 +79,9 @@ jobs:
           sudo apt-get install -y \
             musl-tools zstd lz4 squashfs-tools e2fsprogs \
             bc flex bison libelf-dev libssl-dev \
-            nftables iptables clang llvm iproute2
+            nftables iptables clang llvm iproute2 \
+            postgresql postgresql-client
+          sudo systemctl stop postgresql || true
           rustup target add x86_64-unknown-linux-musl
 
       - name: Cache heavy compiled artifacts (vmlinux-slim, app sqsh images) & Cargo
@@ -88,10 +90,12 @@ jobs:
           path: |
             artifacts/vmlinux
             artifacts/vmlinux-slim
+            artifacts/jailer
             artifacts/blender-ultra.sqsh*
             artifacts/chromium.sqsh*
             artifacts/obscura.sqsh*
             artifacts/sculta.sqsh*
+            artifacts/postgres.sqsh*
             ~/.cargo/registry
             guest-init/target
             host-orch/target
@@ -116,6 +120,9 @@ jobs:
       - name: Run Step 13 (100% Rust Orchestrator, Zero Python in Critical Path)
         run: sudo ./artifacts/host-orch rust-orch --art-dir artifacts
 
+      - name: Run Step 14 (Diff Snapshots, Jailer, KSM, Backend Pay-per-Use, Dedicated & Hybrid Postgres + SQLite)
+        run: sudo python3 scripts/run_etapa14.py
+
       - name: Publish Steps 10-12 report to Job Summary
         if: always()
         run: |
@@ -136,6 +143,7 @@ jobs:
             artifacts/etapa11_results.json
             artifacts/etapa12_results.json
             artifacts/etapa13_results.json
+            artifacts/etapa14_results.json
             artifacts/ultra_meta.json
             artifacts/*.log
           if-no-files-found: ignore
