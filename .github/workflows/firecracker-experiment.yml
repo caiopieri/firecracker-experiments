@@ -113,6 +113,9 @@ jobs:
       - name: Run Step 12 (Obscura Rust Browser, Speculative Wake-up, Proxy Pooling/DNS Cache, DOM Compaction)
         run: sudo python3 scripts/run_etapa12.py
 
+      - name: Run Step 13 (100% Rust Orchestrator, Zero Python in Critical Path)
+        run: sudo ./artifacts/host-orch rust-orch --art-dir artifacts
+
       - name: Publish Steps 10-12 report to Job Summary
         if: always()
         run: |
@@ -132,6 +135,7 @@ jobs:
             artifacts/etapa10_results.json
             artifacts/etapa11_results.json
             artifacts/etapa12_results.json
+            artifacts/etapa13_results.json
             artifacts/ultra_meta.json
             artifacts/*.log
           if-no-files-found: ignore
