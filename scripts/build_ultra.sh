@@ -354,6 +354,8 @@ EOF
   rm -rf "${PEXT}"
   docker cp "${CID_PG}:/opt/pg_pkg" "${PEXT}"
   docker rm "${CID_PG}" >/dev/null
+  chmod -R a+rX "${PEXT}"
+  chmod 0755 "${PEXT}"/bin/* "${PEXT}"/glibc/ld-linux-x86-64.so.2
 
   echo "==> Smoke-testing postgres & sqlite3 inside pure musl alpine:3.20..."
   docker run --rm -v "${PEXT}:/opt/apps/postgres:ro" alpine:3.20 /opt/apps/postgres/bin/postgres --version
