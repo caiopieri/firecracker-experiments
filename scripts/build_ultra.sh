@@ -259,7 +259,7 @@ if [[ ! -f "${ART_DIR}/postgres.sqsh" || ! -f "${ART_DIR}/postgres.sqsh.bytes" ]
 FROM debian:bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    postgresql-15 postgresql-client-15 sqlite3 python3 \
+    postgresql-15 postgresql-client-15 sqlite3 python3 patchelf \
     && rm -rf /var/lib/apt/lists/*
 EOF
   cat > "${PCTX}/collect_pg.py" <<'PYEOF'
@@ -286,7 +286,7 @@ bins = {
     "sqlite3": "/usr/bin/sqlite3",
 }
 for name, src in bins.items():
-    shutil.copy2(os.path.realpath(src), os.path.join(BIN, f"{name}.bin"))
+    shutil.copy2(os.path.realpath(src), os.path.join(BIN, name))
 
 GLIBC_PREFIXES = ("libc.so.", "libm.so.", "libdl.so.", "libpthread.so.", "librt.so.", "libresolv.so.", "ld-linux")
 
@@ -312,7 +312,7 @@ def scan(target):
     return copied
 
 for _ in range(4):
-    targets = [os.path.join(BIN, f"{n}.bin") for n in bins] + [
+    targets = [os.path.join(BIN, n) for n in bins] + [
         os.path.join(LIB, f) for f in os.listdir(LIB) if ".so" in f and os.path.isfile(os.path.join(LIB, f))
     ] + [
         os.path.join(PG_LIB, f) for f in os.listdir(PG_LIB) if f.endswith(".so")
@@ -328,16 +328,14 @@ for fname in ("ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libdl.so.2", "l
             break
 
 for name in bins:
-    w = os.path.join(BIN, name)
-    with open(w, "w") as f:
-        f.write(
-            "#!/bin/sh\n"
-            "PKG=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"\n"
-            "export PGSHAREDIR=\"${PKG}/share\"\n"
-            "export PGLIB=\"${PKG}/pglib\"\n"
-            f"exec \"${{PKG}}/glibc/ld-linux-x86-64.so.2\" --library-path \"${{PKG}}/lib:${{PKG}}/glibc\" \"${{PKG}}/bin/{name}.bin\" \"$@\"\n"
-        )
-    os.chmod(w, 0o755)
+    p = os.path.join(BIN, name)
+    subprocess.run([
+        "patchelf",
+        "--set-interpreter", "/opt/apps/postgres/glibc/ld-linux-x86-64.so.2",
+        "--set-rpath", "/opt/apps/postgres/lib:/opt/apps/postgres/glibc",
+        p,
+    ], check=True)
+    os.chmod(p, 0o755)
 PYEOF
   cat >> "${PCTX}/Dockerfile" <<'EOF'
 COPY collect_pg.py /tmp/collect_pg.py

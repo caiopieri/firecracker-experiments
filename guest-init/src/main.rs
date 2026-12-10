@@ -585,13 +585,15 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                 let mut err_s = String::new();
                 if !Path::new("/mnt/user/pgdata/PG_VERSION").exists() {
                     let init_out = Command::new("/opt/apps/postgres/bin/initdb")
-                        .args(["-D", pgdata, "-U", "postgres", "--auth=trust", "--encoding=UTF8", "--no-locale"])
+                        .args(["-D", pgdata, "-U", "postgres", "--auth=trust", "--encoding=UTF8", "--no-locale", "-L", "/opt/apps/postgres/share"])
+                        .env("PGSHAREDIR", "/opt/apps/postgres/share")
+                        .env("PGLIB", "/opt/apps/postgres/pglib")
                         .uid(101)
                         .gid(101)
                         .output();
                     if let Ok(o) = init_out {
                         if !o.status.success() {
-                            err_s = format!("initdb: {}", String::from_utf8_lossy(&o.stderr));
+                            err_s = format!("initdb: {} | {}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
                         }
                     } else if let Err(e) = init_out {
                         err_s = format!("initdb spawn: {e}");
@@ -609,6 +611,8 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
                             "-o", "-h 127.0.0.1 -p 5432 -k /var/run/postgresql -c shared_buffers=16MB -c max_connections=20",
                             "-w", "start",
                         ])
+                        .env("PGSHAREDIR", "/opt/apps/postgres/share")
+                        .env("PGLIB", "/opt/apps/postgres/pglib")
                         .uid(101)
                         .gid(101)
                         .output();
@@ -631,32 +635,44 @@ fn handle_client(stream_fd: RawFd, init_us: u128, profile: &str) {
             }
             "SQLITE_BENCH" => {
                 let n: usize = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(100);
-                let _ = mount_postgres();
-                let db_path = "/mnt/user/local_agent.db";
-                let mut sql = String::from("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nCREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v INT);\n");
-                for i in 0..n {
-                    sql.push_str(&format!("INSERT OR REPLACE INTO kv VALUES('k{i}', {i});\n"));
+                if let Err(e) = mount_postgres() {
+                    format!("{{\"ok\":false,\"error\":\"mount_postgres: {}\"}}\n", json_escape(&e.to_string()))
+                } else {
+                    let db_path = "/mnt/user/local_agent.db";
+                    let mut sql = String::from("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nCREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v INT);\n");
+                    for i in 0..n {
+                        sql.push_str(&format!("INSERT OR REPLACE INTO kv VALUES('k{i}', {i});\n"));
+                    }
+                    sql.push_str("SELECT count(*), sum(v) FROM kv;\n");
+                    let t0 = Instant::now();
+                    match Command::new("/opt/apps/postgres/bin/sqlite3")
+                        .arg(db_path)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                    {
+                        Ok(mut child) => {
+                            if let Some(mut sin) = child.stdin.take() {
+                                let _ = sin.write_all(sql.as_bytes());
+                            }
+                            match child.wait_with_output() {
+                                Ok(out) => {
+                                    let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                                    let us_per_op = ((t0.elapsed().as_micros() as f64 / n.max(1) as f64) * 100.0).round() / 100.0;
+                                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                    format!(
+                                        "{{\"ok\":{},\"ops\":{},\"ms\":{},\"us_per_op\":{},\"out\":\"{}\",\"err\":\"{}\"}}\n",
+                                        out.status.success(), n, ms, us_per_op, json_escape(&stdout), json_escape(&stderr)
+                                    )
+                                }
+                                Err(e) => format!("{{\"ok\":false,\"error\":\"wait: {}\"}}\n", json_escape(&e.to_string())),
+                            }
+                        }
+                        Err(e) => format!("{{\"ok\":false,\"error\":\"spawn: {}\"}}\n", json_escape(&e.to_string())),
+                    }
                 }
-                sql.push_str("SELECT count(*), sum(v) FROM kv;\n");
-                let t0 = Instant::now();
-                let mut child = Command::new("/opt/apps/postgres/bin/sqlite3")
-                    .arg(db_path)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .expect("sqlite3 spawn");
-                if let Some(mut sin) = child.stdin.take() {
-                    let _ = sin.write_all(sql.as_bytes());
-                }
-                let out = child.wait_with_output().expect("sqlite3 wait");
-                let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                let us_per_op = ((t0.elapsed().as_micros() as f64 / n.max(1) as f64) * 100.0).round() / 100.0;
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                format!(
-                    "{{\"ok\":{},\"ops\":{},\"ms\":{},\"us_per_op\":{},\"out\":\"{}\"}}\n",
-                    out.status.success(), n, ms, us_per_op, json_escape(&stdout)
-                )
             }
             "CHROMIUM_TEST" => {
                 let url = parts.get(1).copied().unwrap_or("http://api.authorized.local/app");
