@@ -330,12 +330,18 @@ for fname in ("ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libdl.so.2", "l
 for name in bins:
     p = os.path.join(BIN, name)
     subprocess.run([
-        "patchelf",
+        "patchelf", "--force-rpath",
         "--set-interpreter", "/opt/apps/postgres/glibc/ld-linux-x86-64.so.2",
         "--set-rpath", "/opt/apps/postgres/lib:/opt/apps/postgres/glibc",
         p,
     ], check=True)
     os.chmod(p, 0o755)
+
+for folder in (LIB, PG_LIB):
+    for f in os.listdir(folder):
+        fp = os.path.join(folder, f)
+        if os.path.isfile(fp) and ".so" in f:
+            subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "/opt/apps/postgres/lib:/opt/apps/postgres/glibc", fp], check=False)
 PYEOF
   cat >> "${PCTX}/Dockerfile" <<'EOF'
 COPY collect_pg.py /tmp/collect_pg.py
