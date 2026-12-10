@@ -41,8 +41,9 @@ ldd "${GUEST_INIT_BIN}" 2>&1 || true
 GUEST_INIT_BYTES="$(du -sb "${GUEST_INIT_BIN}" | awk '{print $1}')"
 
 ULTRA_DIR="$(mktemp -d)"
-mkdir -p "${ULTRA_DIR}"/{sbin,proc,sys,dev,dev/pts,dev/shm,tmp,run,var/run/postgresql,etc,mnt/user,opt/apps/blender,opt/apps/chromium_ro,opt/apps/chromium_env,opt/apps/obscura,opt/apps/sculta,opt/apps/postgres}
+mkdir -p "${ULTRA_DIR}"/{bin,sbin,proc,sys,dev,dev/pts,dev/shm,tmp,run,var/run/postgresql,etc,mnt/user,opt/apps/blender,opt/apps/chromium_ro,opt/apps/chromium_env,opt/apps/obscura,opt/apps/sculta,opt/apps/postgres}
 chmod -R a+rX "${ULTRA_DIR}"
+touch "${ULTRA_DIR}/bin/sh" && chmod 0000 "${ULTRA_DIR}/bin/sh"
 chmod 1777 "${ULTRA_DIR}/tmp" "${ULTRA_DIR}/dev/shm" "${ULTRA_DIR}/var/run/postgresql"
 cp "${GUEST_INIT_BIN}" "${ULTRA_DIR}/sbin/init"
 chmod +x "${ULTRA_DIR}/sbin/init"
@@ -260,7 +261,7 @@ if [[ ! -f "${ART_DIR}/postgres.sqsh" || ! -f "${ART_DIR}/postgres.sqsh.bytes" ]
 FROM debian:bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    postgresql-15 postgresql-client-15 sqlite3 python3 patchelf \
+    postgresql-15 postgresql-client-15 sqlite3 python3 patchelf busybox-static \
     && rm -rf /var/lib/apt/lists/*
 EOF
   cat > "${PCTX}/collect_pg.py" <<'PYEOF'
@@ -278,6 +279,8 @@ os.makedirs(GLIBC, exist_ok=True)
 
 shutil.copytree("/usr/share/postgresql/15", SHARE, dirs_exist_ok=True)
 shutil.copytree("/usr/lib/postgresql/15/lib", PG_LIB, dirs_exist_ok=True)
+shutil.copy2("/bin/busybox", os.path.join(BIN, "sh"))
+os.chmod(os.path.join(BIN, "sh"), 0o755)
 
 bins = {
     "postgres": "/usr/lib/postgresql/15/bin/postgres",

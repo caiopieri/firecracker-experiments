@@ -235,6 +235,9 @@ fn mount_sculta() -> io::Result<()> {
 }
 
 fn mount_postgres() -> io::Result<()> {
+    if !is_mounted("/dev/shm") {
+        do_mount("tmpfs", "/dev/shm", "tmpfs", 0, Some("size=128m,mode=1777"))?;
+    }
     if !Path::new("/opt/apps/postgres/bin/postgres").exists() {
         let dev = if Path::new("/dev/vdc").exists() {
             "/dev/vdc"
@@ -244,6 +247,9 @@ fn mount_postgres() -> io::Result<()> {
             "/dev/vde"
         };
         do_mount(dev, "/opt/apps/postgres", "squashfs", libc::MS_RDONLY, None)?;
+    }
+    if Path::new("/opt/apps/postgres/bin/sh").exists() && Path::new("/bin/sh").exists() {
+        let _ = do_mount("/opt/apps/postgres/bin/sh", "/bin/sh", "none", libc::MS_BIND, None);
     }
     Ok(())
 }

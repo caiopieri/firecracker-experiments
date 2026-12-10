@@ -371,7 +371,7 @@ def main():
         user_disk=disk_pg,
         app_postgres=os.path.join(ART_DIR, "postgres.sqsh"),
         log_path=os.path.join(ART_DIR, "vm14d_pg.log"),
-        mem_mib=512,
+        mem_mib=1024,
     )
     wait_for_vsock_ping(vs_pg)
 
